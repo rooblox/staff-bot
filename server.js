@@ -522,16 +522,6 @@ if (action === 'ready') {
         }
     });
 
-    // ========== DEBUG (remove after testing) ==========
-    app.get('/api/debug/sessions', async (req, res) => {
-        try {
-            const weekStart = getCurrentWeekStart();
-            const sessions = await Session.find({ weekStart, status: { $in: ['pending', 'approved', 'active'] } });
-            const links = await RobloxLink.find({});
-            res.json({ weekStart, sessionCount: sessions.length, sessions: sessions.map(s => ({ id: s._id, hostDiscordId: s.hostDiscordId, hostName: s.hostName, day: s.scheduledDay, time: s.time, status: s.status })), links });
-        } catch (err) { res.status(500).json({ error: err.message }); }
-    });
-
     // ========== HEALTH CHECK ==========
     app.get('/health', (req, res) => {
         res.status(200).json({ status: 'ok', bot: client.user?.tag || 'not ready' });
