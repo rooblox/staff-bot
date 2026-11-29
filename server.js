@@ -47,6 +47,9 @@ function createServer(client) {
     const app = express();
     app.use(express.json());
 
+    // Discord webhook relay for the Roblox game (see webhookRelay.js)
+    require('./webhookRelay')(app);
+
     process.on('uncaughtException', (err) => {
         console.error('❌ Uncaught Exception in server:', err);
     });
