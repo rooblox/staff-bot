@@ -1,5 +1,5 @@
 const {
-    SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder,
+    SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder, ButtonBuilder, ButtonStyle,
     ApplicationCommandOptionType: T,
 } = require('discord.js');
 
@@ -33,6 +33,172 @@ const TYPE_NAMES = {
     [T.String]: 'text', [T.Integer]: 'whole number', [T.Number]: 'number', [T.Boolean]: 'true/false',
     [T.User]: 'user', [T.Channel]: 'channel', [T.Role]: 'role', [T.Mentionable]: 'user or role', [T.Attachment]: 'file',
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🧪 PRACTICE QUIZ — real situations, A/B/C/D answers, nothing is run or saved.
+// The FIRST option in each list is the correct one (answers are shuffled when
+// shown). `cmds` links a scenario to commands so "Practice /strike" only asks
+// about /strike. Add new scenarios to the end of this list.
+// ─────────────────────────────────────────────────────────────────────────────
+const SCENARIOS = [
+    { cmds: ['strike'],
+      q: 'A Barista was rude to a customer. HR decided it deserves a formal warning that goes on their record. Which command?',
+      options: ['/strike', '/notes', '/blacklist', '/escalate'],
+      explain: '`/strike` saves a strike to their staff record, DMs them the reason, and posts a 🛑 Staff Strike Issued log. `/notes` is for internal notes with no punishment.' },
+    { cmds: ['notes'],
+      q: 'You coached a staff member about their tone. It\'s not a punishment, but HR should know about it later. Which command?',
+      options: ['/notes action:Add', '/strike', '/removediscipline', '/remind'],
+      explain: '`/notes` adds a private internal note to their record. It shows on `/staffinfo` but the staff member is not DMed and it isn\'t discipline.' },
+    { cmds: ['staffinfo', 'viewdiscipline'],
+      q: 'You need to see everything on a staff member\'s record: strikes, terminations, blacklists AND notes. Which command?',
+      options: ['/staffinfo', '/viewdiscipline', '/lookuproblox', '/sessionhistory'],
+      explain: '`/staffinfo` shows the full summary including notes. `/viewdiscipline` only shows strikes, terminations and blacklists.' },
+    { cmds: ['staffinfo', 'viewdiscipline'],
+      q: 'An ex-staff member left the Discord server, and they don\'t show up when you type their name in /staffinfo. What do you do?',
+      options: ['Paste their Discord user ID into the user box', 'Nothing, their record was deleted', 'Use /lookuproblox instead', 'Ask them to rejoin first'],
+      explain: 'Records are never deleted. Turn on Developer Mode, right-click their name on an old message or log → **Copy User ID**, and paste it into the `user` box.' },
+    { cmds: ['removediscipline'],
+      q: 'A strike was given by mistake. In /removediscipline, what goes in the `number` box?',
+      options: ['Its number in their ACTIVE strikes list', 'Leave it blank, it removes the latest', 'The message ID of the strike log', 'Their total number of strikes ever'],
+      explain: 'For strikes, `number` is required and counts only **active** strikes (check `/staffinfo` or `/viewdiscipline` first). Leaving it blank gives "Invalid strike number".' },
+    { cmds: ['removediscipline'],
+      q: 'You run /removediscipline with type Termination. Which termination gets removed?',
+      options: ['Their most recent termination', 'The one with the number you type', 'All of their terminations', 'The oldest termination'],
+      explain: 'For terminations and blacklists the bot always removes the **most recent** one. Only strikes use the `number` box.' },
+    { cmds: ['removediscipline', 'staffinfo'],
+      q: 'After you remove a strike with /removediscipline, what happens to it?',
+      options: ['It stays on their record, marked as a past strike', 'It is deleted forever', 'It turns into a note', 'It is sent to the staff member'],
+      explain: 'Nothing is deleted. The strike moves to **Past Strikes** on `/staffinfo`, with who removed it and why, and a ✅ Discipline Removed log is posted.' },
+    { cmds: ['grouppromote', 'promotion'],
+      q: 'A Barista earned a promotion to the next rank up in the Roblox group. Which command actually changes their Roblox rank?',
+      options: ['/grouppromote', '/promotion', '/trainingrequest', '/changerank only works for this'],
+      explain: '`/grouppromote` moves them **exactly one rank up** in the Roblox group. `/promotion` only sends the congratulations DM and the log. It does not touch Roblox.' },
+    { cmds: ['promotion'],
+      q: 'What does /promotion do on its own?',
+      options: ['DMs them a promotion notice and posts a log', 'Changes their Roblox group rank', 'Gives them new Discord roles automatically', 'Removes their strikes'],
+      explain: '`/promotion` sends the 🎉 promotion DM (old rank → new rank) and posts a 🎉 Staff Promotion log. Change the Roblox rank separately with `/grouppromote` or `/changerank`.' },
+    { cmds: ['changerank'],
+      q: 'Someone needs to go from Trainee straight to Senior Barista, skipping ranks. Which command?',
+      options: ['/changerank', '/grouppromote', '/promotion', '/revertabuse'],
+      explain: '`/changerank` lets you pick the exact rank from a dropdown. `/grouppromote` can only move someone up one rank at a time.' },
+    { cmds: ['grouppromote', 'groupdemote', 'changerank', 'rankterminate'],
+      q: 'The `discord_user` box on /grouppromote, /groupdemote, /changerank and /rankterminate is optional. Why fill it in?',
+      options: ['So the person gets a DM about it', 'So the change saves to their staff record', 'Without it the rank change fails', 'It pings HR'],
+      explain: 'The rank change happens either way, but the bot can only DM the person if you tell it their Discord account.' },
+    { cmds: ['rankterminate', 'terminate'],
+      q: 'Which command kicks someone out of the dev Roblox group?',
+      options: ['/rankterminate', '/terminate', '/blacklist', '/groupdemote'],
+      explain: '`/rankterminate` removes them from the **dev** Roblox group. `/terminate` records the termination and DMs them but doesn\'t change any Roblox group.' },
+    { cmds: ['terminate'],
+      q: 'You run /terminate on a staff member. What does it do?',
+      options: ['Saves it to their record, DMs them, posts a log', 'Kicks them from the Roblox group', 'Bans them from the Discord server', 'Removes all their Discord roles'],
+      explain: '`/terminate` adds a termination to their staff record, DMs them a Termination Notice with how to appeal, and posts a ⚡ Staff Terminated log. Roles and Roblox ranks are handled separately.' },
+    { cmds: ['blacklist'],
+      q: 'Someone did something serious enough that they should never be hired as staff again. Which command records that?',
+      options: ['/blacklist', '/strike', '/notes', '/terminate'],
+      explain: '`/blacklist` saves a blacklist to their record, DMs them and posts a ⛔ Staff Blacklisted log. It shows on `/staffinfo` if they ever reapply.' },
+    { cmds: ['strike', 'terminate', 'blacklist'],
+      q: 'The `proof` box on /strike, /terminate and /blacklist is optional. Should you fill it in?',
+      options: ['Yes, add a screenshot link if you have one', 'No, it is only for owners', 'Only if they ask for it', 'No, it slows the command down'],
+      explain: 'Proof is saved with the record. It makes appeals and future reviews much easier when someone looks back months later.' },
+    { cmds: ['demotion', 'groupdemote'],
+      q: 'A staff member is being demoted. Which command changes their actual Roblox group rank?',
+      options: ['/groupdemote', '/demotion', '/removediscipline', '/strike'],
+      explain: '`/groupdemote` moves them **one rank down** in the Roblox group. `/demotion` sends the DM and log only.' },
+    { cmds: ['loa'],
+      q: 'You are going on vacation for two weeks. Which command, and what format is the return date?',
+      options: ['/loa with return date DD/MM/YY', '/loa with return date MM/DD/YYYY', '/resign with your last day', '/remind with days:14'],
+      explain: '`/loa` asks for `return_date` as **DD/MM/YY** (e.g. 25/12/26). Your request goes to the LOA channel for HR to approve, deny or ask for more info.' },
+    { cmds: ['loa'],
+      q: 'Your LOA ends and the bot DMs you a return reminder. What happens if you ignore it for 24 hours?',
+      options: ['Your LOA closes automatically and LOA roles are removed', 'Your LOA is extended a week', 'You get a strike', 'Nothing happens'],
+      explain: 'If you don\'t respond within 24 hours the LOA closes automatically and the roles are removed, and a log is posted saying you didn\'t respond.' },
+    { cmds: ['resign'],
+      q: 'A staff member tells you they are quitting. Which command logs it?',
+      options: ['/resign', '/terminate', '/loa', '/notes'],
+      explain: '`/resign` logs the resignation with their reason and last day in your department\'s resignation log channel.' },
+    { cmds: ['incidentreport'],
+      q: 'A player was exploiting in-game. You have screenshots and witnesses, and SHR should have a history for blacklist reviews. Which command?',
+      options: ['/incidentreport', '/strike', '/escalate', '/auditalts'],
+      explain: '`/incidentreport` files a 📋 report with their Roblox username, what happened, witnesses and proof in the incident log that SHR reviews.' },
+    { cmds: ['escalate'],
+      q: 'A situation is above your authority and needs SHR or Presidential leadership now. Which command?',
+      options: ['/escalate', '/incidentreport', '/dm', '/remind'],
+      explain: '`/escalate` sends your details straight to SHR or Presidential leadership. Pick which one in `escalate_to`.' },
+    { cmds: ['revertabuse'],
+      q: 'Someone abused ranking permissions and changed a lot of ranks in the last few hours. Which command undoes it?',
+      options: ['/revertabuse', '/groupdemote on each person', '/removediscipline', '/changerank'],
+      explain: '`/revertabuse` reverts **all** rank changes made in the past 24 hours in one go.' },
+    { cmds: ['lookuproblox'],
+      q: 'You want to check a Roblox user\'s info and their current rank in the group. Which command?',
+      options: ['/lookuproblox', '/staffinfo', '/linkroblox', '/verify'],
+      explain: '`/lookuproblox` shows a Roblox user\'s info and group rank. `/staffinfo` is for Discord staff records.' },
+    { cmds: ['help'],
+      q: 'You forgot which boxes /grouppromote needs. What\'s the fastest way to check?',
+      options: ['/help command:grouppromote', 'Run it and see what errors', 'Ask in general chat', '/ping'],
+      explain: '`/help command:<name>` shows every option, which ones are required, and an example.' },
+];
+
+const LETTERS = ['A', 'B', 'C', 'D'];
+const QUIZ_LENGTH = 5;
+const shuffle = arr => { const a = [...arr]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const scenariosFor = names => (names ? SCENARIOS.filter(s => s.cmds.some(c => names.includes(c))) : SCENARIOS);
+
+function startQuiz(names, label) {
+    const pool = shuffle(scenariosFor(names)).slice(0, QUIZ_LENGTH).map(s => {
+        const order = shuffle(s.options.map((text, idx) => ({ text, correct: idx === 0 })));
+        return { ...s, shown: order, answer: order.findIndex(o => o.correct) };
+    });
+    return { label, pool, idx: 0, score: 0, missed: [], answered: null };
+}
+
+function quizQuestionView(quiz) {
+    const s = quiz.pool[quiz.idx];
+    const done = quiz.answered !== null;
+    const right = done && quiz.answered === s.answer;
+    const e = new EmbedBuilder()
+        .setTitle(`🧪 Practice — Question ${quiz.idx + 1} of ${quiz.pool.length}`)
+        .setColor(!done ? COLOR : right ? 0x2ECC71 : 0xE74C3C)
+        .setDescription(`**${s.q}**\n\n${s.shown.map((o, i) => `**${LETTERS[i]})** ${o.text}`).join('\n')}`)
+        .setFooter({ text: `${quiz.label} • Practice only: nothing is run or saved • Only you can see this` });
+    if (done) {
+        e.addFields({ name: right ? '✅ Correct!' : `❌ Not quite. The answer is ${LETTERS[s.answer]}`, value: s.explain });
+    }
+    const answers = new ActionRowBuilder().addComponents(s.shown.map((o, i) => new ButtonBuilder()
+        .setCustomId(`help_qa_${i}`)
+        .setLabel(LETTERS[i])
+        .setDisabled(done)
+        .setStyle(!done ? ButtonStyle.Primary : i === s.answer ? ButtonStyle.Success : i === quiz.answered ? ButtonStyle.Danger : ButtonStyle.Secondary)));
+    const rows = [answers];
+    const nav = new ActionRowBuilder();
+    if (done) nav.addComponents(new ButtonBuilder().setCustomId('help_qnext').setStyle(ButtonStyle.Primary)
+        .setLabel(quiz.idx + 1 < quiz.pool.length ? 'Next ▶' : 'See results 🏁'));
+    nav.addComponents(new ButtonBuilder().setCustomId('help_qquit').setLabel('Exit practice').setStyle(ButtonStyle.Secondary));
+    rows.push(nav);
+    return { embeds: [e], components: rows };
+}
+
+function quizResultsView(quiz) {
+    const total = quiz.pool.length;
+    const pct = quiz.score / total;
+    const e = new EmbedBuilder()
+        .setTitle(`🏁 Practice complete — ${quiz.score}/${total}`)
+        .setColor(pct === 1 ? 0x2ECC71 : pct >= 0.6 ? 0xF1C40F : 0xE74C3C)
+        .setDescription(pct === 1 ? 'Perfect score! You know these commands. 🎉'
+            : pct >= 0.6 ? 'Nice work. Have a look at the ones you missed below.'
+            : 'Worth another go. Read the ones you missed, then try again.')
+        .setFooter({ text: `${quiz.label} • Practice only: nothing was run or saved` });
+    if (quiz.missed.length) {
+        e.addFields({ name: '📌 Review what you missed', value: clip(quiz.missed.map(s => `• ${s.explain}`).join('\n'), 1024) });
+    }
+    return e;
+}
+
+function practiceRow(buttons) {
+    const row = new ActionRowBuilder();
+    for (const b of buttons) row.addComponents(new ButtonBuilder().setCustomId(b.id).setLabel(b.label).setStyle(b.style ?? ButtonStyle.Success));
+    return row;
+}
 
 // Load every slash command this server actually has, keyed by name.
 async function loadCommands(interaction, client) {
@@ -69,7 +235,7 @@ function overviewEmbed(groups, total) {
     return new EmbedBuilder()
         .setTitle('📖 Kavià Café Staff Bot — Help')
         .setColor(COLOR)
-        .setDescription(`There are **${total} commands**, sorted into categories below.\nPick a category from the menu to see its commands, then pick a command for full details.`)
+        .setDescription(`There are **${total} commands**, sorted into categories below.\nPick a category from the menu to see its commands, then pick a command for full details.\n\n🧪 **Want to test yourself?** Press **Practice** for a quick quiz on real situations. Nothing is run or saved.`)
         .addFields(groups.map(g => ({
             name: `${g.emoji} ${g.name} (${g.list.length})`,
             value: `${g.blurb}\n${g.list.map(c => `\`/${c.name}\``).join(' ')}`.slice(0, 1024),
@@ -156,11 +322,33 @@ function menus(groups, activeKey, activeCmd) {
     return rows;
 }
 
+// Builds the normal browsing screen (overview, a category, or one command).
+function browseView(state, groups, all, findGroup) {
+    if (state.cmd) {
+        const cmd = all.get(state.cmd);
+        const g = findGroup(cmd.name);
+        const rows = menus(groups, g?.key ?? state.key, cmd.name);
+        if (scenariosFor([cmd.name]).length) rows.push(practiceRow([{ id: `help_quiz_cmd_${cmd.name}`, label: `🧪 Practice /${cmd.name}` }]));
+        return { embeds: [commandEmbed(cmd, g)], components: rows };
+    }
+    if (state.key) {
+        const g = groups.find(x => x.key === state.key);
+        const rows = menus(groups, g.key);
+        if (scenariosFor(g.list.map(c => c.name)).length >= 3) rows.push(practiceRow([{ id: `help_quiz_cat_${g.key}`, label: `🧪 Practice ${g.name}` }]));
+        return { embeds: [categoryEmbed(g)], components: rows };
+    }
+    const rows = menus(groups, null);
+    rows.push(practiceRow([{ id: 'help_quiz_all', label: `🧪 Practice (${QUIZ_LENGTH} questions)` }]));
+    return { embeds: [overviewEmbed(groups, all.size)], components: rows };
+}
+
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('help')
         .setDescription('Show every bot command, what it does and how to use it')
         .addStringOption(o => o.setName('command').setDescription('Jump straight to one command, e.g. staffinfo').setRequired(false)),
+
+    SCENARIOS, // exported so the scenario list can be checked/tested
 
     async execute(interaction, client) {
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
@@ -169,8 +357,9 @@ module.exports = {
         const groups = groupCommands(all);
         const findGroup = name => groups.find(g => g.list.some(c => c.name === name));
 
-        let view;
-        let activeKey = null;
+        const state = { key: null, cmd: null }; // where the user is browsing
+        let quiz = null;                        // active practice quiz, if any
+
         const wanted = interaction.options.getString('command')?.toLowerCase().replace(/^\//, '').trim();
         if (wanted) {
             const cmd = all.get(wanted)
@@ -180,34 +369,69 @@ module.exports = {
                 const close = [...all.keys()].filter(n => n[0] === wanted[0]).slice(0, 8).map(n => `\`/${n}\``).join(' ');
                 return interaction.editReply({ content: `❌ No command called \`/${wanted}\`.${close ? `\nDid you mean: ${close}` : ''}\nRun \`/help\` with no options to browse everything.` });
             }
-            const g = findGroup(cmd.name);
-            activeKey = g?.key ?? null;
-            view = { embeds: [commandEmbed(cmd, g)], components: menus(groups, activeKey, cmd.name) };
-        } else {
-            view = { embeds: [overviewEmbed(groups, all.size)], components: menus(groups, null) };
+            state.cmd = cmd.name;
+            state.key = findGroup(cmd.name)?.key ?? null;
         }
 
-        const message = await interaction.editReply(view);
+        const message = await interaction.editReply(browseView(state, groups, all, findGroup));
 
-        const collector = message.createMessageComponentCollector({ time: 10 * 60 * 1000 });
+        const collector = message.createMessageComponentCollector({ idle: 15 * 60 * 1000 });
         collector.on('collect', async i => {
             if (!i.customId.startsWith('help_')) return;
             try {
-                if (i.customId === 'help_cat') {
+                const id = i.customId;
+
+                // ── Browsing ──
+                if (id === 'help_cat') {
                     const v = i.values[0];
-                    if (v === '__overview') {
-                        activeKey = null;
-                        return i.update({ embeds: [overviewEmbed(groups, all.size)], components: menus(groups, null) });
-                    }
-                    activeKey = v;
-                    const g = groups.find(x => x.key === v);
-                    return i.update({ embeds: [categoryEmbed(g)], components: menus(groups, v) });
+                    state.key = v === '__overview' ? null : v;
+                    state.cmd = null;
+                    return i.update(browseView(state, groups, all, findGroup));
                 }
-                if (i.customId === 'help_cmd') {
-                    const cmd = all.get(i.values[0]);
-                    const g = findGroup(cmd.name);
-                    activeKey = g?.key ?? activeKey;
-                    return i.update({ embeds: [commandEmbed(cmd, g)], components: menus(groups, activeKey, cmd.name) });
+                if (id === 'help_cmd') {
+                    state.cmd = i.values[0];
+                    state.key = findGroup(state.cmd)?.key ?? state.key;
+                    return i.update(browseView(state, groups, all, findGroup));
+                }
+
+                // ── Start a practice quiz ──
+                if (id.startsWith('help_quiz_')) {
+                    if (id === 'help_quiz_all') quiz = startQuiz(null, 'All commands');
+                    else if (id.startsWith('help_quiz_cat_')) {
+                        const g = groups.find(x => x.key === id.slice('help_quiz_cat_'.length));
+                        quiz = startQuiz(g.list.map(c => c.name), `${g.emoji} ${g.name}`);
+                    } else if (id.startsWith('help_quiz_cmd_')) {
+                        const name = id.slice('help_quiz_cmd_'.length);
+                        quiz = startQuiz([name], `/${name}`);
+                    }
+                    if (!quiz?.pool.length) { quiz = null; return i.update(browseView(state, groups, all, findGroup)); }
+                    quiz.source = id;
+                    return i.update(quizQuestionView(quiz));
+                }
+
+                // ── During a quiz ──
+                if (id.startsWith('help_qa_') && quiz && quiz.answered === null) {
+                    quiz.answered = Number(id.slice('help_qa_'.length));
+                    const s = quiz.pool[quiz.idx];
+                    if (quiz.answered === s.answer) quiz.score++;
+                    else quiz.missed.push(s);
+                    return i.update(quizQuestionView(quiz));
+                }
+                if (id === 'help_qnext' && quiz) {
+                    quiz.idx++;
+                    quiz.answered = null;
+                    if (quiz.idx < quiz.pool.length) return i.update(quizQuestionView(quiz));
+                    const source = quiz.source;
+                    const results = quizResultsView(quiz);
+                    quiz = null;
+                    return i.update({ embeds: [results], components: [practiceRow([
+                        { id: source, label: '🔁 Practice again' },
+                        { id: 'help_qquit', label: '📖 Back to help', style: ButtonStyle.Secondary },
+                    ])] });
+                }
+                if (id === 'help_qquit') {
+                    quiz = null;
+                    return i.update(browseView(state, groups, all, findGroup));
                 }
             } catch (err) {
                 if (err.code !== 10062 && err.code !== 40060) console.error('[help] menu error:', err);
