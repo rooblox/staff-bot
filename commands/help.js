@@ -71,7 +71,7 @@ const SCENARIOS = [
       explain: 'Nothing is deleted. The strike moves to **Past Strikes** on `/staffinfo`, with who removed it and why, and a ✅ Discipline Removed log is posted.' },
     { cmds: ['grouppromote', 'promotion'],
       q: 'A Barista earned a promotion to the next rank up in the Roblox group. Which command actually changes their Roblox rank?',
-      options: ['/grouppromote', '/promotion', '/trainingrequest', '/changerank only works for this'],
+      options: ['/grouppromote', '/promotion', '/trainingrequest', '/sessionrecap'],
       explain: '`/grouppromote` moves them **exactly one rank up** in the Roblox group. `/promotion` only sends the congratulations DM and the log. It does not touch Roblox.' },
     { cmds: ['promotion'],
       q: 'What does /promotion do on its own?',
@@ -137,7 +137,52 @@ const SCENARIOS = [
       q: 'You forgot which boxes /grouppromote needs. What\'s the fastest way to check?',
       options: ['/help command:grouppromote', 'Run it and see what errors', 'Ask in general chat', '/ping'],
       explain: '`/help command:<name>` shows every option, which ones are required, and an example.' },
+
+    // ── Hosting sessions (done with the schedule post buttons, not a command) ──
+    { cmds: ['hosting'],
+      q: 'You want to host a shift on Friday. How do you sign up?',
+      options: ['Click Friday on the 📅 Weekly Session Schedule post', '/sessionrecap', '/trainingrequest', 'Ask HR to add you'],
+      explain: 'Sessions are claimed from the **📅 Weekly Session Schedule** post: click the day, then pick a time, shift type, co-host and reminder. HR then approves it.' },
+    { cmds: ['hosting'],
+      q: 'The bot DMs you "⏰ Session Starting Soon!" 10 minutes before your shift. What do you do?',
+      options: ['Press "Yes, I am still hosting" within 8 minutes', 'Nothing, it starts on its own', 'Reply to the DM with "yes"', 'Run /sessionrecap'],
+      explain: 'You must press **✅ Yes, I am still hosting** within **8 minutes**. If you don\'t respond, the session is auto-cancelled and logged as a no-show.' },
+    { cmds: ['hosting'],
+      q: 'Something came up and you can\'t host your session tomorrow. What\'s the right move?',
+      options: ['Cancel it from "📋 Manage My Sessions" on the schedule post', 'Just don\'t show up', 'Submit an /loa', 'Wait for the 10-minute DM and ignore it'],
+      explain: '**📋 Manage My Sessions** on the schedule post lists your sessions with a Cancel button for each. Cancelling early frees the slot for someone else. A no-show gets logged.' },
+    { cmds: ['hosting'],
+      q: 'How many sessions can you claim in one week?',
+      options: ['Up to 7 (aim for at least 2)', 'Exactly 2', 'Up to 3', 'Unlimited'],
+      explain: 'You can claim up to **7** per week. **2** is the weekly quota. The schedule resets every **Sunday at 11 PM EST**.' },
+    { cmds: ['hosting'],
+      q: 'While claiming a slot you want a co-host. How do you add them?',
+      options: ['Press "➕ Add a Co-Host" and paste their Discord user ID', 'Type @their name in the time box', 'They claim the same slot themselves', '/dm them the time'],
+      explain: '**➕ Add a Co-Host** asks for their Discord **user ID** (right-click them → Copy User ID). Choose **No Co-Host** if you\'re hosting alone.' },
 ];
+
+// Guides for things staff do with buttons instead of slash commands.
+// Each one appears in its category's menu like a command.
+const SCHEDULE_CHANNEL_ID = '1493737208597971045';
+const GUIDES = [
+    { key: 'hosting', category: 'sessions', emoji: '📖', label: 'How to host a session',
+      description: 'Claim a slot, get approved, go live',
+      aliases: ['host', 'hosting', 'session', 'sessions', 'schedule', 'shift', 'claim'],
+      embed: () => new EmbedBuilder()
+          .setTitle('📖 How to host a session')
+          .setColor(COLOR)
+          .setDescription(`Sessions aren't started with a command. Everything happens on the **📅 Weekly Session Schedule** post in <#${SCHEDULE_CHANNEL_ID}>.`)
+          .addFields(
+              { name: '1️⃣ Claim a slot', value: 'Click a **day button** on the schedule post. Grey days are already gone. You can claim up to **7** sessions a week; the quota is **2**. First come, first served.' },
+              { name: '2️⃣ Fill in the details', value: '• **Time:** pick a slot (shown in EST, CET and PT)\n• **Shift type:** Regular Shift or Recruitment Shift\n• **Co-host:** ➕ Add a Co-Host (paste their Discord user ID) or No Co-Host\n• **Reminder:** 24 hrs before, 12 hrs before, or 10 min only' },
+              { name: '3️⃣ Wait for approval', value: 'HR gets your request. You\'ll get a DM when it\'s **accepted** (with your weekly quota bar) or **declined** (with the reason).' },
+              { name: '4️⃣ Confirm 10 minutes before', value: 'The bot DMs you **⏰ Session Starting Soon!** Press **✅ Yes, I am still hosting** within **8 minutes**, or the session is auto-cancelled and logged as a no-show.' },
+              { name: '5️⃣ Go live', value: 'At start time the bot posts the announcement with the banner and pings **Sessions Ping**. Head in-game and host!' },
+              { name: '📋 Need to change something?', value: 'Press **📋 Manage My Sessions** on the schedule post to see your sessions, cancel one, or claim another. The schedule resets every **Sunday at 11 PM EST**.' },
+          )
+          .setFooter({ text: '☕ Sessions & Shifts • Only you can see this' }) },
+];
+const guidesIn = key => GUIDES.filter(g => g.category === key);
 
 const LETTERS = ['A', 'B', 'C', 'D'];
 const QUIZ_LENGTH = 5;
@@ -238,16 +283,16 @@ function overviewEmbed(groups, total) {
         .setDescription(`There are **${total} commands**, sorted into categories below.\nPick a category from the menu to see its commands, then pick a command for full details.\n\n🧪 **Want to test yourself?** Press **Practice** for a quick quiz on real situations. Nothing is run or saved.`)
         .addFields(groups.map(g => ({
             name: `${g.emoji} ${g.name} (${g.list.length})`,
-            value: `${g.blurb}\n${g.list.map(c => `\`/${c.name}\``).join(' ')}`.slice(0, 1024),
+            value: `${g.blurb}\n${[...guidesIn(g.key).map(x => `${x.emoji} **${x.label}**`), g.list.map(c => `\`/${c.name}\``).join(' ')].join('\n')}`.slice(0, 1024),
         })))
-        .setFooter({ text: 'Tip: /help command:<name> jumps straight to one command • Only you can see this' });
+        .setFooter({ text: 'Tip: /help command:<name> jumps to one command, /help command:host shows how to host • Only you can see this' });
 }
 
 function categoryEmbed(g) {
     return new EmbedBuilder()
         .setTitle(`${g.emoji} ${g.name}`)
         .setColor(COLOR)
-        .setDescription(g.list.map(c => `${mention(c)}\n${c.description}`).join('\n\n').slice(0, 4096))
+        .setDescription([...guidesIn(g.key).map(x => `${x.emoji} **${x.label}**\n${x.description}. Pick it from the menu below.`), ...g.list.map(c => `${mention(c)}\n${c.description}`)].join('\n\n').slice(0, 4096))
         .setFooter({ text: 'Pick a command below for its options and an example • Only you can see this' });
 }
 
@@ -316,7 +361,10 @@ function menus(groups, activeKey, activeCmd) {
             new StringSelectMenuBuilder()
                 .setCustomId('help_cmd')
                 .setPlaceholder('🔎 Choose a command for details')
-                .addOptions(g.list.slice(0, 25).map(c => ({ label: `/${c.name}`, value: c.name, description: clip(c.description || '—', 100), default: c.name === activeCmd }))),
+                .addOptions([
+                    ...guidesIn(g.key).map(x => ({ label: x.label, value: `guide:${x.key}`, emoji: x.emoji, description: clip(x.description, 100), default: `guide:${x.key}` === activeCmd })),
+                    ...g.list.map(c => ({ label: `/${c.name}`, value: c.name, description: clip(c.description || '—', 100), default: c.name === activeCmd })),
+                ].slice(0, 25)),
         ));
     }
     return rows;
@@ -324,6 +372,12 @@ function menus(groups, activeKey, activeCmd) {
 
 // Builds the normal browsing screen (overview, a category, or one command).
 function browseView(state, groups, all, findGroup) {
+    if (state.guide) {
+        const guide = GUIDES.find(x => x.key === state.guide);
+        const rows = menus(groups, guide.category, `guide:${guide.key}`);
+        if (scenariosFor([guide.key]).length) rows.push(practiceRow([{ id: `help_quiz_cmd_${guide.key}`, label: `🧪 Practice: ${guide.label}` }]));
+        return { embeds: [guide.embed()], components: rows };
+    }
     if (state.cmd) {
         const cmd = all.get(state.cmd);
         const g = findGroup(cmd.name);
@@ -334,7 +388,7 @@ function browseView(state, groups, all, findGroup) {
     if (state.key) {
         const g = groups.find(x => x.key === state.key);
         const rows = menus(groups, g.key);
-        if (scenariosFor(g.list.map(c => c.name)).length >= 3) rows.push(practiceRow([{ id: `help_quiz_cat_${g.key}`, label: `🧪 Practice ${g.name}` }]));
+        if (scenariosFor([...g.list.map(c => c.name), ...guidesIn(g.key).map(x => x.key)]).length >= 2) rows.push(practiceRow([{ id: `help_quiz_cat_${g.key}`, label: `🧪 Practice ${g.name}` }]));
         return { embeds: [categoryEmbed(g)], components: rows };
     }
     const rows = menus(groups, null);
@@ -357,11 +411,15 @@ module.exports = {
         const groups = groupCommands(all);
         const findGroup = name => groups.find(g => g.list.some(c => c.name === name));
 
-        const state = { key: null, cmd: null }; // where the user is browsing
+        const state = { key: null, cmd: null, guide: null }; // where the user is browsing
         let quiz = null;                        // active practice quiz, if any
 
         const wanted = interaction.options.getString('command')?.toLowerCase().replace(/^\//, '').trim();
-        if (wanted) {
+        const wantedGuide = wanted && !all.has(wanted) && GUIDES.find(x => x.aliases.includes(wanted));
+        if (wantedGuide) {
+            state.guide = wantedGuide.key;
+            state.key = wantedGuide.category;
+        } else if (wanted) {
             const cmd = all.get(wanted)
                 || [...all.values()].find(c => c.name.startsWith(wanted))
                 || [...all.values()].find(c => c.name.includes(wanted));
@@ -386,9 +444,17 @@ module.exports = {
                     const v = i.values[0];
                     state.key = v === '__overview' ? null : v;
                     state.cmd = null;
+                    state.guide = null;
+                    return i.update(browseView(state, groups, all, findGroup));
+                }
+                if (id === 'help_cmd' && i.values[0].startsWith('guide:')) {
+                    state.guide = i.values[0].slice('guide:'.length);
+                    state.cmd = null;
+                    state.key = GUIDES.find(x => x.key === state.guide)?.category ?? state.key;
                     return i.update(browseView(state, groups, all, findGroup));
                 }
                 if (id === 'help_cmd') {
+                    state.guide = null;
                     state.cmd = i.values[0];
                     state.key = findGroup(state.cmd)?.key ?? state.key;
                     return i.update(browseView(state, groups, all, findGroup));
@@ -399,10 +465,11 @@ module.exports = {
                     if (id === 'help_quiz_all') quiz = startQuiz(null, 'All commands');
                     else if (id.startsWith('help_quiz_cat_')) {
                         const g = groups.find(x => x.key === id.slice('help_quiz_cat_'.length));
-                        quiz = startQuiz(g.list.map(c => c.name), `${g.emoji} ${g.name}`);
+                        quiz = startQuiz([...g.list.map(c => c.name), ...guidesIn(g.key).map(x => x.key)], `${g.emoji} ${g.name}`);
                     } else if (id.startsWith('help_quiz_cmd_')) {
                         const name = id.slice('help_quiz_cmd_'.length);
-                        quiz = startQuiz([name], `/${name}`);
+                        const guide = GUIDES.find(x => x.key === name);
+                        quiz = startQuiz([name], guide ? `${guide.emoji} ${guide.label}` : `/${name}`);
                     }
                     if (!quiz?.pool.length) { quiz = null; return i.update(browseView(state, groups, all, findGroup)); }
                     quiz.source = id;
