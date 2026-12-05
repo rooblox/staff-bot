@@ -1382,7 +1382,22 @@ function scheduleAgeVerifReping(userId, session) {
     session.ageVerifRepingTimeout = setTimeout(async () => {
         try {
             const currentSession = activeSessions.get(userId);
-            if (!currentSession || !currentSession.awaitingAgeVerif) return;
+            // Stop if this timer belongs to an old/replaced session or the check is no longer pending
+            if (!currentSession || currentSession !== session || !currentSession.awaitingAgeVerif) return;
+            // Double-check the database: if staff already accepted it (possibly handled by another
+            // bot instance during a deploy), don't send a false "not reviewed" reminder.
+            const { TrainingProgress } = require('./db');
+            const saved = await TrainingProgress.findById(userId).lean().catch(() => null);
+            if (!saved || !saved.awaitingAgeVerif || saved.section !== currentSession.section) {
+                currentSession.awaitingAgeVerif = !!saved?.awaitingAgeVerif;
+                return;
+            }
+            // And if the log message was already marked Accepted, stop too
+            if (session.ageVerifLogChannelId && session.ageVerifLogMessageId) {
+                const ch = await client.channels.fetch(session.ageVerifLogChannelId).catch(() => null);
+                const m = ch ? await ch.messages.fetch(session.ageVerifLogMessageId).catch(() => null) : null;
+                if (m?.embeds?.[0]?.title?.includes('Accepted')) { currentSession.awaitingAgeVerif = false; return; }
+            }
             const logChannel = await client.channels.fetch(session.deptConfig.logChannelId);
             if (logChannel?.isTextBased()) {
                 await logChannel.send({
@@ -2362,6 +2377,7 @@ if (interaction.customId.startsWith('dmreply_')) {
             if (session.ageVerifRepingTimeout) clearTimeout(session.ageVerifRepingTimeout);
             session.awaitingAgeVerif = false;
             await interaction.update({ components: [] });
+            await saveTrainingProgress(userId, session);
             try {
                 const logChannel = await client.channels.fetch(session.ageVerifLogChannelId);
                 const logMsg = await logChannel.messages.fetch(session.ageVerifLogMessageId).catch(() => null);
@@ -2470,7 +2486,8 @@ if (interaction.customId.startsWith('dmreply_')) {
                     { name: '🔄 Status', value: 'Training restarted from section 1' }
                 ).setTimestamp()] });
             }
-            session.section = 0; session.phase = 'sections'; session.score = 0; session.quizIndex = 0; session.locked = false; session.awaitingAgeVerif = false;
+            if (session.ageVerifRepingTimeout) clearTimeout(session.ageVerifRepingTimeout);
+            session.section = 0; session.phase = 'sections'; session.score = 0; session.quizIndex = 0; session.locked = false; session.awaitingAgeVerif = false; session.lastAgeVerifContent = null;
             await saveTrainingProgress(userId, session);
             setTimeout(async () => { await sendNextSection(userId, session); }, 2000);
             return;
