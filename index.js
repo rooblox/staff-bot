@@ -3928,7 +3928,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                     const tpl = appResult.getResultTemplate(form, 'pending');
                     await appResult.deliverAppResult(client, {
                         type: 'pending', form, userId: interaction.user.id, text: tpl.text, links: tpl.links,
-                        vars: { userId: interaction.user.id, username: interaction.user.username, form: form.name },
+                        vars: { userId: interaction.user.id, username: interaction.user.username, form: form.name, groupName: appResult.getGroupName(form, appSession.answers) },
                         dmFallback: false, // they already got the DM confirmation above
                     });
                 } catch (err) { console.error('[app submit] pending message failed:', err.message); }
@@ -5305,7 +5305,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 const result = await appResult.deliverAppResult(client, {
                     type: accepting ? 'accepted' : 'declined',
                     form, userId: sub.userId, text, links,
-                    vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, ...appResult.staffVars(interaction) },
+                    vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, groupName: appResult.getGroupName(form, sub.answers), ...appResult.staffVars(interaction) },
                 });
 
                 await interaction.editReply({ content:

@@ -2121,6 +2121,7 @@ function renderResultText(text, vars) {
         .replace(/\{username\}/gi,  vars.username || 'there')
         .replace(/\{form\}/gi,      vars.form     || 'this application')
         .replace(/\{reason\}/gi,    vars.reason   || 'No reason given.')
+        .replace(/\{groupname\}/gi, vars.groupName || 'your group')
         .replace(/\{staffname\}/gi, vars.staffName || vars.staffTag || 'Kavià Café Staff')
         .replace(/\{staffrank\}/gi, vars.staffRank || 'Staff Team')
         .replace(/\{staff\}/gi,     vars.staffId  ? `<@${vars.staffId}>` : 'a staff member');
@@ -2140,6 +2141,14 @@ function staffVars(interaction) {
     };
 }
 
+// Finds the applicant's group name from their answers (the question that asks for a group/community/clan name)
+function getGroupName(form, answers) {
+    const qs = (form?.questions || []).map(q => (typeof q === 'string' ? q : (q?.text || '')).replace(/^\[[^\]]*\]\s*/, ''));
+    const i = qs.findIndex(q => /\b(group|community|clan|server|organi[sz]ation)('?s)?\b[^?]*\bname\b|\bname\b[^?]*\b(of )?(your|the)\s+(group|community|clan|organi[sz]ation)\b/i.test(q));
+    const a = i >= 0 ? String(answers?.[i] || '').trim().split('\n')[0].trim() : '';
+    return a ? a.slice(0, 100) : null;
+}
+
 // The opposite of smartFixTemplate: shows a saved message in plain words for editing,
 // so staff never see {placeholders}. smartFixTemplate turns it back when they save.
 function friendlyTemplate(text) {
@@ -2148,6 +2157,7 @@ function friendlyTemplate(text) {
         .replace(/\{username\}/gi, '@user')
         .replace(/\{reason\}/gi, '[reason]')
         .replace(/\{form\}/gi, '[application name]')
+        .replace(/\{groupname\}/gi, '[group name]')
         .replace(/\{staffname\}/gi, '[your name]')
         .replace(/\{staffrank\}/gi, '[your rank]')
         .replace(/\{staff\}/gi, '@staff');
@@ -2186,6 +2196,15 @@ function smartFixTemplate(input, type) {
         }
         return line;
     }).join('\n');
+    // A line that is just "Reason" (maybe quoted/bold, maybe with an emoji), e.g. "> Reason 📁"
+    text = text.split('\n').map(line => {
+        const m = line.match(/^(\s*(?:[|>]\s*)?)(\**_*)\s*reason\s*(\**_*)\s*([\p{Extended_Pictographic}\uFE0F\u200D\s]*)$/iu);
+        if (!m || type !== 'declined' || /\{reason\}/i.test(line)) return line;
+        reasonFixed = true;
+        const quote = /[|>]/.test(m[1]) ? '> ' : '';
+        const emoji = m[4].trim();
+        return `${quote}${emoji ? emoji + ' ' : ''}{reason}`;
+    }).join('\n');
     const reasonRx = /\[(?:insert )?reason[^\]]*\]|<(?:insert )?reason[^>]*>|\((?:insert )?reason(?: here)?\)|insert reason(?: (?:for|of) (?:failure|declin\w*|denial))?(?: here)?/gi;
     if (reasonRx.test(text)) { text = text.replace(reasonRx, '{reason}'); reasonFixed = true; }
     if (reasonFixed) note('the reason spot → filled with the reason you type when declining');
@@ -2204,6 +2223,10 @@ function smartFixTemplate(input, type) {
         }
     }
     text = lines.join('\n');
+
+    // Group name: [group name], [*group name PUT IN THE GROUP NAME HERE*], <group name>, @group
+    const groupRx = /\[[^\]\n]*?\b(?:group|community|clan)('?s)?\s+name\b[^\]\n]*\]|<[^>\n]*?\b(?:group|community|clan)('?s)?\s+name\b[^>\n]*>|@group(?:name)?\b/gi;
+    if (groupRx.test(text)) { text = text.replace(groupRx, '{groupname}'); note('`[group name]` → the group name from their application'); }
 
     // Application name
     const formRx = /\[(?:application|form|app)(?: name)?\]|<(?:application|form|app)(?: name)?>|\((?:application|form) name\)/gi;
@@ -2240,19 +2263,50 @@ function parseResultLinks(raw) {
 }
 const resultLinksToText = links => (links || []).map(l => `${l.label} | ${l.url}`).join('\n');
 
+// Picks an icon for a link button: the emoji the staff member put at the start of the
+// name, otherwise one based on the site (Discord, Roblox, docs…).
+function linkButtonLook(link) {
+    const m = String(link.label).match(/^\s*(<a?:\w{2,32}:\d{15,25}>|(?:\p{Extended_Pictographic}|\p{Regional_Indicator})(?:️|‍(?:\p{Extended_Pictographic})|\p{Emoji_Modifier})*)\s*(.*)$/u);
+    if (m && m[2].trim()) return { emoji: m[1], label: m[2].trim() };
+    const u = String(link.url).toLowerCase();
+    const emoji = /discord\.(gg|com\/invite)/.test(u) ? '💬'
+        : /roblox\.com/.test(u) ? '🎮'
+        : /docs\.google|forms\.gle|notion\.|\.pdf\b/.test(u) ? '📄'
+        : /youtube\.com|youtu\.be/.test(u) ? '▶️'
+        : /trello\.com/.test(u) ? '📋'
+        : '🔗';
+    return { emoji, label: String(link.label).trim() };
+}
+
+// "[Main Server]" in the message → a clickable link when a link button has that name
+function linkifyBracketNames(text, links) {
+    if (!links?.length) return text;
+    const norm = s => String(s).replace(/<a?:\w+:\d+>|[\p{Extended_Pictographic}️‍*_~`]/gu, '').replace(/^join\s+/i, '').trim().toLowerCase();
+    const byName = new Map(links.map(l => [norm(l.label), l.url]));
+    return String(text).replace(/\[([^\[\]\n]{1,80})\](?!\()/g, (whole, name) => {
+        const url = byName.get(norm(name));
+        return url ? `[${name.replace(/^\*+|\*+$/g, '')}](${url})` : whole;
+    });
+}
+
 function buildResultPayload(type, text, links, vars) {
     const meta = RESULT_TYPES[type];
+    const body = linkifyBracketNames(resolveCustomEmojis(renderResultText(text, vars), vars.client), links);
     const embed = new EmbedBuilder()
         .setTitle(`${meta.title} — ${vars.form}`.slice(0, 256))
         .setColor(meta.color)
-        .setDescription(resolveCustomEmojis(renderResultText(text, vars), vars.client).slice(0, 4096))
+        .setDescription(body.slice(0, 4096))
         .setTimestamp();
     if (vars.staffTag && type !== 'pending') embed.setFooter({ text: `Reviewed by ${vars.staffTag} • Kavià Café` });
     else embed.setFooter({ text: 'Kavià Café' });
     const rows = [];
     for (let i = 0; i < (links || []).length && rows.length < 2; i += 5) {
-        rows.push(new ActionRowBuilder().addComponents(links.slice(i, i + 5).map(l =>
-            new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(l.label.slice(0, 80)).setURL(l.url))));
+        rows.push(new ActionRowBuilder().addComponents(links.slice(i, i + 5).map(l => {
+            const look = linkButtonLook(l);
+            const b = new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(look.label.slice(0, 80)).setURL(l.url);
+            try { b.setEmoji(look.emoji); } catch {}
+            return b;
+        })));
     }
     return { embeds: [embed], components: rows };
 }
@@ -2352,7 +2406,7 @@ async function handleResultTemplateModal(interaction) {
     const reset = !text || text === DEFAULT_RESULT_TEXT[type];
     await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}`]: { text: reset ? '' : text, links } } });
 
-    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction), client: interaction.client };
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', groupName: 'Example Group', ...staffVars(interaction), client: interaction.client };
     if (!vars.staffRank) vars.staffRank = 'Your Rank';
     const preview = buildResultPayload(type, reset ? DEFAULT_RESULT_TEXT[type] : text, links, vars);
     return interaction.editReply({
@@ -2430,7 +2484,7 @@ function ctxView(session, forms, interaction) {
             new ButtonBuilder().setCustomId(`abctx_cancel_${interaction.user.id}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary)),
     ];
     const fixed = smartFixTemplate(session.text, session.type || 'accepted');
-    const vars = { userId: interaction.user.id, username: interaction.user.username, form: session.formName || 'Your Application', reason: 'Your answers were too short.', ...staffVars(interaction), client: interaction.client };
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: session.formName || 'Your Application', reason: 'Your answers were too short.', groupName: 'Example Group', ...staffVars(interaction), client: interaction.client };
     if (!vars.staffRank) vars.staffRank = 'Your Rank';
     const preview = buildResultPayload(session.type || 'accepted', fixed.text, session.links, vars);
     return {
@@ -2617,7 +2671,7 @@ async function handleMessagesPanel(interaction) {
         case 'preview': {
             const t = interaction.values[0];
             const tpl = getResultTemplate(form, t);
-            const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction), client: interaction.client };
+            const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', groupName: 'Example Group', ...staffVars(interaction), client: interaction.client };
             if (!vars.staffRank) vars.staffRank = 'Your Rank';
             await interaction.update(mpMainView(form)); // reset the dropdown
             return interaction.followUp({ content: `👁️ **${mpType(t).name}** preview — you appear as the applicant, and the reason is an example:`, ...buildResultPayload(t, tpl.text, tpl.links, vars), flags: 64 });
@@ -2691,7 +2745,7 @@ async function handleResultMessagesButton(interaction) {
 
 module.exports.appMessageContextCommand = appMessageContextCommand;
 module.exports.appResult = {
-    friendlyTemplate, handleMessagesPanel, mpMainView, mpLinksView,
+    linkButtonLook, linkifyBracketNames, getGroupName, friendlyTemplate, handleMessagesPanel, mpMainView, mpLinksView,
     handleUseAsAppMessage, handleCtxComponent, splitMessageLinks, improveLinkLabels,
     buildResultMessagesStep, handleResultMessagesButton, smartFixTemplate, staffVars,
     RESULT_TYPES, DEFAULT_RESULT_TEXT, getResultTemplate, renderResultText, parseResultLinks,
