@@ -2159,7 +2159,7 @@ function smartFixTemplate(input, type) {
     let reasonFixed = false;
     text = text.split('\n').map(line => {
         const m = line.match(/^\s*[|>]?\s*\**\s*reason\s*\**\s*[:\-–]\s*\**\s*(.*)$/i);
-        if (m && !/\{reason\}/i.test(line) && (m[1].trim() === '' || /insert|reason here|put|type|write|^\[.*\]$|^<.*>$|^\(.*\)$|^x+$|^\.{2,}$|^_+$|failure|^n\/?a$/i.test(m[1].trim()))) {
+        if (m && !/\{reason\}/i.test(line) && (m[1].trim() === '' || /\breason\b|\b(insert|input|enter|add|fill|put|type|write|place|paste|state|give|provide|explain)\b|\bhere\b|^\[.*\]$|^<.*>$|^\(.*\)$|^\{.*\}$|^x+$|^\.{2,}$|^…$|^_+$|^-+$|^\?+$|failure|^why\b|^(n\/?a|tbd|tba|todo|blank|none)$/i.test(m[1].trim()))) {
             reasonFixed = true; return '> **Reason:** {reason}';
         }
         return line;
