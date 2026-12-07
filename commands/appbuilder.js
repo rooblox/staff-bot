@@ -14,6 +14,7 @@
  *   /appbuilder setclosedate           — Set/clear auto-close date on an open form
  *   /appbuilder statusboard            — Post/update the status board
  *   /appbuilder send <form_search>     — Resend Apply button for already-open form
+ *   /appbuilder messages <form> <type> — Set the Accepted / Declined / Pending message + links
  */
 
 'use strict';
@@ -1743,12 +1744,32 @@ module.exports = {
         .addSubcommand(sub => sub
             .setName('send')
             .setDescription('Re-send the Apply button for an already-open form')
+        )
+        // ── messages
+        .addSubcommand(sub => sub
+            .setName('messages')
+            .setDescription('Set the Accepted / Declined / Pending message and links for a form')
+            .addStringOption(o => o.setName('form_search').setDescription('Part of the form name').setRequired(true).setMaxLength(80))
+            .addStringOption(o => o.setName('type').setDescription('Which message to edit').setRequired(true).addChoices(
+                { name: '✅ Accepted', value: 'accepted' },
+                { name: '❌ Declined', value: 'declined' },
+                { name: '📨 Pending (posted when they submit)', value: 'pending' },
+            ))
         ),
 
     async execute(interaction, client) {
         const sub    = interaction.options.getSubcommand();
         const userId = interaction.user.id;
         const { AppForm, AppStatusBoard } = require('../db');
+
+        // ── messages ──────────────────────────────────────────────────────────
+        if (sub === 'messages') {
+            const search = interaction.options.getString('form_search');
+            const type   = interaction.options.getString('type');
+            const form   = await AppForm.findOne({ name: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } });
+            if (!form) return interaction.reply({ content: `❌ No form found matching **${search}**.`, flags: 64 });
+            return interaction.showModal(module.exports.appResult.buildResultTemplateModal(form, type));
+        }
 
         // ── create ────────────────────────────────────────────────────────────
         if (sub === 'create') {
@@ -2067,4 +2088,186 @@ module.exports.handleBuilderInteraction = async function(interaction, client) {
     if (id.startsWith('abclose_')) return handleCloseInteraction(interaction, client);
     if (id.startsWith('absend_'))  return handleSendPick(interaction, client);
     return false;
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// APPLICATION RESULT MESSAGES — Accepted / Declined / Pending
+// Each form can have its own message + link buttons per result type, set with
+// /appbuilder messages. Results are posted in the applicant's open ticket
+// (with an @mention); if they have no open ticket, they're DMed instead.
+// Placeholders: {user} {username} {form} {reason} {staff}
+// ─────────────────────────────────────────────────────────────────────────────
+const RESULT_TYPES = {
+    accepted: { title: '✅ Application Accepted', color: 0x57f287 },
+    declined: { title: '❌ Application Declined', color: 0xe74c3c },
+    pending:  { title: '📨 Application Received', color: 0xf1c40f },
+};
+const DEFAULT_RESULT_TEXT = {
+    accepted: 'Congratulations {user}! 🎉 Your application for **{form}** has been **accepted**.\n\nA staff member will follow up with your next steps shortly.',
+    declined: 'Hello {user}, unfortunately your application for **{form}** has been **declined** at this time.\n\n**Reason:**\n{reason}\n\nYou may reapply **one more time**. Your next submission will be marked as a resubmission, so please take the feedback above into account.',
+    pending:  'Thanks for applying, {user}! Your application for **{form}** has been received and is now **pending review**.\n\nYou\'ll be notified as soon as a decision has been made.',
+};
+
+function getResultTemplate(form, type) {
+    const saved = form?.resultMessages?.[type] || {};
+    return {
+        text:  saved.text && saved.text.trim() ? saved.text : DEFAULT_RESULT_TEXT[type],
+        links: Array.isArray(saved.links) ? saved.links : [],
+        custom: !!(saved.text && saved.text.trim()),
+    };
+}
+
+function renderResultText(text, vars) {
+    return String(text)
+        .replace(/\{user\}/gi,     vars.userId  ? `<@${vars.userId}>`  : 'there')
+        .replace(/\{username\}/gi, vars.username || 'there')
+        .replace(/\{form\}/gi,     vars.form     || 'this application')
+        .replace(/\{reason\}/gi,   vars.reason   || 'No reason given.')
+        .replace(/\{staff\}/gi,    vars.staffId  ? `<@${vars.staffId}>` : 'a staff member');
+}
+
+// "Label | URL" per line (a bare URL also works). Returns { links, errors }.
+function parseResultLinks(raw) {
+    const links = [], errors = [];
+    for (const line of String(raw || '').split('\n').map(l => l.trim()).filter(Boolean)) {
+        let label, url;
+        const bar = line.lastIndexOf('|');
+        if (bar !== -1) { label = line.slice(0, bar).trim(); url = line.slice(bar + 1).trim(); }
+        else url = line;
+        if (/^discord\.gg\//i.test(url) || /^www\./i.test(url)) url = 'https://' + url;
+        let parsed;
+        try { parsed = new URL(url); } catch { errors.push(`\`${line.slice(0, 60)}\` — not a valid link`); continue; }
+        if (!/^https?:$/.test(parsed.protocol)) { errors.push(`\`${line.slice(0, 60)}\` — must start with https://`); continue; }
+        if (!label) label = /discord\.(gg|com\/invite)/i.test(parsed.href) ? 'Join Server' : parsed.hostname.replace(/^www\./, '');
+        if (links.length >= 10) { errors.push('Only the first 10 links are kept.'); break; }
+        links.push({ label: label.slice(0, 80), url: parsed.href });
+    }
+    return { links, errors };
+}
+const resultLinksToText = links => (links || []).map(l => `${l.label} | ${l.url}`).join('\n');
+
+function buildResultPayload(type, text, links, vars) {
+    const meta = RESULT_TYPES[type];
+    const embed = new EmbedBuilder()
+        .setTitle(`${meta.title} — ${vars.form}`.slice(0, 256))
+        .setColor(meta.color)
+        .setDescription(renderResultText(text, vars).slice(0, 4096))
+        .setTimestamp();
+    if (vars.staffTag && type !== 'pending') embed.setFooter({ text: `Reviewed by ${vars.staffTag} • Kavià Café` });
+    else embed.setFooter({ text: 'Kavià Café' });
+    const rows = [];
+    for (let i = 0; i < (links || []).length && rows.length < 2; i += 5) {
+        rows.push(new ActionRowBuilder().addComponents(links.slice(i, i + 5).map(l =>
+            new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(l.label.slice(0, 80)).setURL(l.url))));
+    }
+    return { embeds: [embed], components: rows };
+}
+
+// Find the applicant's open ticket channel (prefers the form's ticket server, newest first)
+async function findApplicantTicketChannel(client, userId, form) {
+    try {
+        const { Ticket } = require('../db');
+        const tickets = await Ticket.find({ userId, status: { $in: ['open', 'claimed'] } }).sort({ createdAt: -1 }).limit(10);
+        const ordered = [
+            ...tickets.filter(t => form?.ticketServerId && t.serverId === form.ticketServerId),
+            ...tickets.filter(t => !(form?.ticketServerId && t.serverId === form.ticketServerId)),
+        ];
+        for (const t of ordered) {
+            const ch = await client.channels.fetch(t.channelId).catch(() => null);
+            if (ch?.isTextBased()) return ch;
+        }
+    } catch (err) { console.error('[appResult] ticket lookup failed:', err.message); }
+    return null;
+}
+
+// Posts in their ticket (pinging them) or falls back to DM.
+// Returns { where: 'ticket'|'dm'|'none', channelId? }
+async function deliverAppResult(client, { type, form, userId, text, links, vars, dmFallback = true }) {
+    const payload = buildResultPayload(type, text, links, vars);
+    const ticket = await findApplicantTicketChannel(client, userId, form);
+    if (ticket) {
+        const sent = await ticket.send({ content: `<@${userId}>`, allowedMentions: { users: [userId] }, ...payload }).catch(err => { console.error('[appResult] ticket send failed:', err.message); return null; });
+        if (sent) return { where: 'ticket', channelId: ticket.id };
+    }
+    if (!dmFallback) return { where: 'none' };
+    const user = await client.users.fetch(userId).catch(() => null);
+    const dm = user ? await user.send(payload).catch(() => null) : null;
+    return { where: dm ? 'dm' : 'none' };
+}
+
+const describeDelivery = r => r.where === 'ticket' ? `Posted in their ticket <#${r.channelId}>.`
+    : r.where === 'dm' ? 'They have no open ticket, so it was sent to their **DMs**.'
+    : '⚠️ They have no open ticket and their DMs are closed, so the message **could not be delivered**.';
+
+// Modal shown by /appbuilder messages
+function buildResultTemplateModal(form, type) {
+    const tpl = getResultTemplate(form, type);
+    const label = { accepted: 'Accepted', declined: 'Declined', pending: 'Pending' }[type];
+    return new ModalBuilder()
+        .setCustomId(`abmsg_${form._id}_${type}`)
+        .setTitle(`${label} message — ${form.name}`.slice(0, 45))
+        .addComponents(
+            new ActionRowBuilder().addComponents(new TextInputBuilder()
+                .setCustomId('text').setLabel('Message (clear it to reset to default)')
+                .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(4000)
+                .setPlaceholder('Use {user} {username} {form} {staff}' + (type === 'declined' ? ' {reason}' : ''))
+                .setValue(tpl.text.slice(0, 4000))),
+            new ActionRowBuilder().addComponents(new TextInputBuilder()
+                .setCustomId('links').setLabel('Link buttons: Label | URL (one per line)')
+                .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(2000)
+                .setPlaceholder('Main Server | https://discord.gg/abc123\nRoblox Group | https://www.roblox.com/communities/13827902')
+                .setValue(resultLinksToText(tpl.links).slice(0, 2000))),
+        );
+}
+
+// Modal shown when staff press Pass / Decline (pre-filled, editable per applicant)
+function buildReviewModal(customId, title, form, type, { withReason = false } = {}) {
+    const tpl = getResultTemplate(form, type);
+    const rows = [];
+    if (withReason) rows.push(new ActionRowBuilder().addComponents(new TextInputBuilder()
+        .setCustomId('reason').setLabel('Reason for declining')
+        .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(1000)
+        .setPlaceholder('Be clear and constructive — this is shown to the applicant as {reason}.')));
+    rows.push(
+        new ActionRowBuilder().addComponents(new TextInputBuilder()
+            .setCustomId('text').setLabel('Message to applicant (edit for this one only)')
+            .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
+            .setValue(tpl.text.slice(0, 4000))),
+        new ActionRowBuilder().addComponents(new TextInputBuilder()
+            .setCustomId('links').setLabel('Link buttons: Label | URL (optional)')
+            .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(2000)
+            .setPlaceholder('Main Server | https://discord.gg/abc123')
+            .setValue(resultLinksToText(tpl.links).slice(0, 2000))),
+    );
+    return new ModalBuilder().setCustomId(customId).setTitle(title.slice(0, 45)).addComponents(...rows);
+}
+
+// Saves the /appbuilder messages modal
+async function handleResultTemplateModal(interaction) {
+    const { AppForm } = require('../db');
+    const [, formId, type] = interaction.customId.split('_');
+    if (!RESULT_TYPES[type]) return interaction.reply({ content: '❌ Unknown message type.', flags: 64 });
+    const form = await AppForm.findById(formId).catch(() => null);
+    if (!form) return interaction.reply({ content: '❌ That form no longer exists.', flags: 64 });
+
+    const text = interaction.fields.getTextInputValue('text').trim();
+    const { links, errors } = parseResultLinks(interaction.fields.getTextInputValue('links'));
+    const reset = !text || text === DEFAULT_RESULT_TEXT[type];
+    await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}`]: { text: reset ? '' : text, links } } });
+
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Example reason', staffId: interaction.user.id, staffTag: interaction.user.tag };
+    const preview = buildResultPayload(type, reset ? DEFAULT_RESULT_TEXT[type] : text, links, vars);
+    return interaction.reply({
+        content: `✅ **${RESULT_TYPES[type].title.slice(2)}** message saved for **${form.name}**${reset ? ' (using the default text)' : ''}.` +
+            (errors.length ? `\n⚠️ Some links were skipped:\n${errors.join('\n')}` : '') +
+            '\n\n**Preview** (this is what the applicant will see in their ticket):',
+        ...preview,
+        flags: 64,
+    });
+}
+
+module.exports.appResult = {
+    RESULT_TYPES, DEFAULT_RESULT_TEXT, getResultTemplate, renderResultText, parseResultLinks,
+    buildResultPayload, findApplicantTicketChannel, deliverAppResult, describeDelivery,
+    buildResultTemplateModal, buildReviewModal, handleResultTemplateModal,
 };

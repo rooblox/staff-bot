@@ -238,7 +238,10 @@ const appFormSchema = new mongoose.Schema({
     openedById: String,          // Discord user ID of whoever ran /application open
     openedByTag: String,
     closeAt: Date,               // auto-close at this time (optional)
-    closeWarningDmSent: { type: Boolean, default: false }  // true once 24h-before DM is sent
+    closeWarningDmSent: { type: Boolean, default: false },  // true once 24h-before DM is sent
+    // Custom result messages set with /appbuilder messages:
+    // { accepted: { text, links: [{label,url}] }, declined: {...}, pending: {...} }
+    resultMessages: { type: mongoose.Schema.Types.Mixed, default: {} }
 }, { versionKey: false });
 
 // Tracks the pinned status board message(s) that auto-update on open/close

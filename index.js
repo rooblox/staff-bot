@@ -3889,8 +3889,19 @@ if (interaction.customId.startsWith('dmreply_')) {
                 // ── STEP 2: Confirm to the applicant right away ──────────────────
                 await interaction.followUp({ embeds: [new EmbedBuilder()
                     .setTitle('✅ Application Submitted!')
-                    .setDescription(`Your application for **${form.name}** has been submitted. You'll receive a DM when it's been reviewed.`)
+                    .setDescription(`Your application for **${form.name}** has been submitted. You'll be notified when it's been reviewed.`)
                     .setColor(0x57f287).setTimestamp()] });
+
+                // ── STEP 2b: Post the Pending message in their ticket (if they have one) ──
+                try {
+                    const { appResult } = require('./commands/appbuilder');
+                    const tpl = appResult.getResultTemplate(form, 'pending');
+                    await appResult.deliverAppResult(client, {
+                        type: 'pending', form, userId: interaction.user.id, text: tpl.text, links: tpl.links,
+                        vars: { userId: interaction.user.id, username: interaction.user.username, form: form.name },
+                        dmFallback: false, // they already got the DM confirmation above
+                    });
+                } catch (err) { console.error('[app submit] pending message failed:', err.message); }
 
                 // ── STEP 3: Post to log channel (in its own try so it never kills the submission) ──
                 try {
@@ -4067,28 +4078,11 @@ if (interaction.customId.startsWith('dmreply_')) {
             const sub = await AppSubmission.findById(subId);
             if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
             if (sub.status !== 'pending') return interaction.reply({ content: `❌ Already ${sub.status}.`, flags: 64 });
-
-            await AppSubmission.findByIdAndUpdate(subId, { status: 'passed', passedBy: interaction.user.id, passedAt: new Date() });
-
-            // Edit the log message
-            const embed = EmbedBuilder.from(interaction.message.embeds[0])
-                .setColor(0x57f287)
-                .setFooter({ text: `✅ Passed by ${interaction.user.tag}` });
-            await interaction.message.edit({ embeds: [embed], components: [] }).catch(() => {});
-
-            // DM applicant
-            const user = await interaction.client.users.fetch(sub.userId).catch(() => null);
-            if (user) {
-                await user.send({
-                    embeds: [new EmbedBuilder()
-                        .setTitle(`✅ Application Update — ${sub.formName}`)
-                        .setDescription(`Your application has been **passed**! A staff member will follow up with next steps.`)
-                        .setColor(0x57f287)
-                        .setTimestamp()]
-                }).catch(() => {});
-            }
-
-            return interaction.reply({ content: '✅ Application passed. Applicant has been notified.', flags: 64 });
+            const form = await AppForm.findById(sub.formId).catch(() => null);
+            const { appResult } = require('./commands/appbuilder');
+            // Pre-filled with the form's Accepted message + links; staff can edit before sending
+            await interaction.showModal(appResult.buildReviewModal(`app_passmodal_${subId}`, 'Accept Application', form, 'accepted'));
+            return;
         }
 
         if (interaction.customId.startsWith('app_ticket_')) {
@@ -4235,21 +4229,13 @@ if (interaction.customId.startsWith('dmreply_')) {
 
         if (interaction.customId.startsWith('app_decline_')) {
             const subId = interaction.customId.replace('app_decline_', '');
-            const modal = new ModalBuilder()
-                .setCustomId(`app_declinemodal_${subId}`)
-                .setTitle('Decline Application');
-            modal.addComponents(
-                new ActionRowBuilder().addComponents(
-                    new TextInputBuilder()
-                        .setCustomId('reason')
-                        .setLabel('Reason for declining')
-                        .setStyle(TextInputStyle.Paragraph)
-                        .setPlaceholder('Be clear and constructive — this will be sent to the applicant.')
-                        .setRequired(true)
-                        .setMaxLength(1000)
-                )
-            );
-            await interaction.showModal(modal);
+            const { AppSubmission, AppForm } = require('./db');
+            const sub = await AppSubmission.findById(subId);
+            if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
+            if (sub.status !== 'pending') return interaction.reply({ content: `❌ Already ${sub.status}.`, flags: 64 });
+            const form = await AppForm.findById(sub.formId).catch(() => null);
+            const { appResult } = require('./commands/appbuilder');
+            await interaction.showModal(appResult.buildReviewModal(`app_declinemodal_${subId}`, 'Decline Application', form, 'declined', { withReason: true }));
             return;
         }
 
@@ -4318,6 +4304,13 @@ if (interaction.customId.startsWith('dmreply_')) {
     } }
 
     if (interaction.isModalSubmit()) {
+        // ========== /appbuilder messages — save Accepted/Declined/Pending format ==========
+        if (interaction.customId.startsWith('abmsg_')) {
+            try { await require('./commands/appbuilder').appResult.handleResultTemplateModal(interaction); }
+            catch (err) { console.error('[abmsg] save failed:', err); await interaction.reply({ content: '❌ Could not save that message.', flags: 64 }).catch(() => {}); }
+            return;
+        }
+
 
         // ========== VERIFICATION SYSTEM — modals ==========
         if (interaction.customId?.startsWith('vsetup_modal_')) {
@@ -5246,50 +5239,50 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
         }
 
         // ========== APPLICATION DECLINE MODAL ==========
-        if (interaction.customId.startsWith('app_declinemodal_')) {
+        if (interaction.customId.startsWith('app_passmodal_') || interaction.customId.startsWith('app_declinemodal_')) {
             await interaction.deferReply({ flags: 64 }).catch(() => {});
+            const accepting = interaction.customId.startsWith('app_passmodal_');
             try {
-                const subId = interaction.customId.replace('app_declinemodal_', '');
-                const reason = interaction.fields.getTextInputValue('reason');
-                const { AppSubmission } = require('./db');
+                const subId = interaction.customId.replace(accepting ? 'app_passmodal_' : 'app_declinemodal_', '');
+                const { AppSubmission, AppForm } = require('./db');
+                const { appResult } = require('./commands/appbuilder');
 
                 const sub = await AppSubmission.findById(subId);
                 if (!sub) return interaction.editReply({ content: '❌ Submission not found.' });
                 if (sub.status !== 'pending') return interaction.editReply({ content: `❌ Already ${sub.status}.` });
+                const form = await AppForm.findById(sub.formId).catch(() => null);
 
-                await AppSubmission.findByIdAndUpdate(subId, {
-                    status: 'declined',
-                    declineReason: reason,
-                    declinedBy: interaction.user.id,
-                    declinedAt: new Date()
-                });
+                const reason = accepting ? null : interaction.fields.getTextInputValue('reason');
+                const text   = interaction.fields.getTextInputValue('text');
+                const { links, errors } = appResult.parseResultLinks(interaction.fields.getTextInputValue('links'));
 
-                // Edit log message to show declined
-                const embed = EmbedBuilder.from(interaction.message.embeds[0])
-                    .setColor(0xe74c3c)
-                    .setFooter({ text: `❌ Declined by ${interaction.user.tag} · Reason: ${reason.slice(0, 80)}${reason.length > 80 ? '...' : ''}` });
-                await interaction.message.edit({ embeds: [embed], components: [] }).catch(() => {});
+                await AppSubmission.findByIdAndUpdate(subId, accepting
+                    ? { status: 'passed', passedBy: interaction.user.id, passedAt: new Date() }
+                    : { status: 'declined', declineReason: reason, declinedBy: interaction.user.id, declinedAt: new Date() });
 
-                // DM applicant — they get one more chance notice
-                const user = await interaction.client.users.fetch(sub.userId).catch(() => null);
-                if (user) {
-                    await user.send({
-                        embeds: [new EmbedBuilder()
-                            .setTitle(`❌ Application Update — ${sub.formName}`)
-                            .setDescription(
-                                `Your application has been **declined** at this time.\n\n` +
-                                `**Reason:**\n${reason}\n\n` +
-                                `You may reapply **one more time**. When you reapply, your submission will be marked as a resubmission. Please take the feedback above into account.`
-                            )
-                            .setColor(0xe74c3c)
-                            .setTimestamp()]
-                    }).catch(() => {});
+                // Update the log message
+                if (interaction.message?.embeds?.[0]) {
+                    const embed = EmbedBuilder.from(interaction.message.embeds[0])
+                        .setColor(accepting ? 0x57f287 : 0xe74c3c)
+                        .setFooter({ text: accepting
+                            ? `✅ Passed by ${interaction.user.tag}`
+                            : `❌ Declined by ${interaction.user.tag} · Reason: ${reason.slice(0, 80)}${reason.length > 80 ? '...' : ''}` });
+                    await interaction.message.edit({ embeds: [embed], components: [] }).catch(() => {});
                 }
 
-                await interaction.editReply({ content: '✅ Application declined. Applicant has been notified and given a resubmission chance.' });
+                // Post in their ticket (or DM if they don't have one)
+                const result = await appResult.deliverAppResult(client, {
+                    type: accepting ? 'accepted' : 'declined',
+                    form, userId: sub.userId, text, links,
+                    vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, staffId: interaction.user.id, staffTag: interaction.user.tag },
+                });
+
+                await interaction.editReply({ content:
+                    `${accepting ? '✅ Application passed.' : '✅ Application declined (they can resubmit once).'} ${appResult.describeDelivery(result)}` +
+                    (errors.length ? `\n⚠️ Some links were skipped:\n${errors.join('\n')}` : '') });
             } catch (err) {
-                console.error('Error declining application:', err);
-                try { await interaction.editReply({ content: '❌ Error declining application.' }); } catch {}
+                console.error('Error reviewing application:', err);
+                try { await interaction.editReply({ content: `❌ Error ${accepting ? 'passing' : 'declining'} application.` }); } catch {}
             }
             return;
         }
