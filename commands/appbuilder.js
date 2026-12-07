@@ -2108,7 +2108,8 @@ const DEFAULT_RESULT_TEXT = {
 function getResultTemplate(form, type) {
     const saved = form?.resultMessages?.[type] || {};
     return {
-        text:  saved.text && saved.text.trim() ? saved.text : DEFAULT_RESULT_TEXT[type],
+        // smartFixTemplate is safe to run again, and upgrades messages saved before newer fixes
+        text:  saved.text && saved.text.trim() ? smartFixTemplate(saved.text, type).text : DEFAULT_RESULT_TEXT[type],
         links: Array.isArray(saved.links) ? saved.links : [],
         custom: !!(saved.text && saved.text.trim()),
     };
@@ -2149,7 +2150,17 @@ function friendlyTemplate(text) {
         .replace(/\{form\}/gi, '[application name]')
         .replace(/\{staffname\}/gi, '[your name]')
         .replace(/\{staffrank\}/gi, '[your rank]')
-        .replace(/\{staff\}/gi, '[your name]');
+        .replace(/\{staff\}/gi, '@staff');
+}
+
+// :emoji_name: → the real server emoji (bots must send custom emojis as <:name:id>)
+function resolveCustomEmojis(text, client) {
+    if (!client?.emojis?.cache) return text;
+    return String(text).replace(/(?<![<\w]|<a):([A-Za-z0-9_]{2,32}):(?!\d)/g, (whole, name) => {
+        const cache = client.emojis.cache;
+        const e = cache.find(x => x.name === name) || cache.find(x => x.name?.toLowerCase() === name.toLowerCase());
+        return e ? e.toString() : whole;
+    });
 }
 
 // Turns a message written the "normal" way into one the bot understands, so staff
@@ -2160,8 +2171,11 @@ function smartFixTemplate(input, type) {
     const note = c => { if (!changes.includes(c)) changes.push(c); };
 
     // Applicant mention: @user, @applicant, [user], <user>, (user), [name of applicant] …
-    const userRx = /@(?:user|applicant|username|name|member|them)\b|[\[<(](?:user|applicant|username|applicant'?s? name|name of (?:the )?applicant|their name|ping|@user)[\]>)]/gi;
+    const userRx = /@\s?\/?\s?(?:user|applicant|username|name|member|them)\b|[\[<(](?:user|applicant|username|applicant'?s? name|name of (?:the )?applicant|their name|ping|@user)[\]>)]/gi;
     if (userRx.test(text)) { text = text.replace(userRx, '{user}'); note('`@user` → pings the applicant'); }
+    // Reviewer mention: @staff, @/staff, @reviewer, @me
+    const staffRx = /@\s?\/?\s?(?:staff|reviewer|staffmember|me)\b/gi;
+    if (staffRx.test(text)) { text = text.replace(staffRx, '{staff}'); note('`@staff` → the staff member who reviewed it'); }
 
     // Reason line: "Reason: insert reason…", "| Reason: [reason]", "Reason: xxx"
     let reasonFixed = false;
@@ -2231,7 +2245,7 @@ function buildResultPayload(type, text, links, vars) {
     const embed = new EmbedBuilder()
         .setTitle(`${meta.title} — ${vars.form}`.slice(0, 256))
         .setColor(meta.color)
-        .setDescription(renderResultText(text, vars).slice(0, 4096))
+        .setDescription(resolveCustomEmojis(renderResultText(text, vars), vars.client).slice(0, 4096))
         .setTimestamp();
     if (vars.staffTag && type !== 'pending') embed.setFooter({ text: `Reviewed by ${vars.staffTag} • Kavià Café` });
     else embed.setFooter({ text: 'Kavià Café' });
@@ -2263,7 +2277,7 @@ async function findApplicantTicketChannel(client, userId, form) {
 // Posts in their ticket (pinging them) or falls back to DM.
 // Returns { where: 'ticket'|'dm'|'none', channelId? }
 async function deliverAppResult(client, { type, form, userId, text, links, vars, dmFallback = true }) {
-    const payload = buildResultPayload(type, text, links, vars);
+    const payload = buildResultPayload(type, text, links, { ...vars, client });
     const ticket = await findApplicantTicketChannel(client, userId, form);
     if (ticket) {
         const sent = await ticket.send({ content: `<@${userId}>`, allowedMentions: { users: [userId] }, ...payload }).catch(err => { console.error('[appResult] ticket send failed:', err.message); return null; });
@@ -2338,7 +2352,7 @@ async function handleResultTemplateModal(interaction) {
     const reset = !text || text === DEFAULT_RESULT_TEXT[type];
     await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}`]: { text: reset ? '' : text, links } } });
 
-    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction) };
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction), client: interaction.client };
     if (!vars.staffRank) vars.staffRank = 'Your Rank';
     const preview = buildResultPayload(type, reset ? DEFAULT_RESULT_TEXT[type] : text, links, vars);
     return interaction.editReply({
@@ -2416,7 +2430,7 @@ function ctxView(session, forms, interaction) {
             new ButtonBuilder().setCustomId(`abctx_cancel_${interaction.user.id}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary)),
     ];
     const fixed = smartFixTemplate(session.text, session.type || 'accepted');
-    const vars = { userId: interaction.user.id, username: interaction.user.username, form: session.formName || 'Your Application', reason: 'Your answers were too short.', ...staffVars(interaction) };
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: session.formName || 'Your Application', reason: 'Your answers were too short.', ...staffVars(interaction), client: interaction.client };
     if (!vars.staffRank) vars.staffRank = 'Your Rank';
     const preview = buildResultPayload(session.type || 'accepted', fixed.text, session.links, vars);
     return {
@@ -2603,7 +2617,7 @@ async function handleMessagesPanel(interaction) {
         case 'preview': {
             const t = interaction.values[0];
             const tpl = getResultTemplate(form, t);
-            const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction) };
+            const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction), client: interaction.client };
             if (!vars.staffRank) vars.staffRank = 'Your Rank';
             await interaction.update(mpMainView(form)); // reset the dropdown
             return interaction.followUp({ content: `👁️ **${mpType(t).name}** preview — you appear as the applicant, and the reason is an example:`, ...buildResultPayload(t, tpl.text, tpl.links, vars), flags: 64 });
