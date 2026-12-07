@@ -77,6 +77,9 @@ for (const vc of verifyCmds) cmds.push(vc.toJSON());
 // Register /sessionrecap
 cmds.push(sessionRecapCommand.toJSON());
 
+// Register right-click → Apps → "Use as App Message"
+cmds.push(require('./commands/appbuilder').appMessageContextCommand.toJSON());
+
 const trainingModule = require('./commands/starttraining');
 const { activeSessions, getSectionEmbed, getSectionButtons, getQuizEmbed, getQuizButtons, getTrainingConfig, TRAINING_DEPTS, saveTrainingProgress, clearTrainingProgress, restoreTrainingSessions } = trainingModule;
 
@@ -1460,6 +1463,27 @@ client.on('interactionCreate', async interaction => {
 
     // Weekly session schedule interactions (buttons, selects, modals prefixed with sched_)
     if (await handleScheduleInteraction(interaction, client)) return;
+
+    // Right-click a message → Apps → "Use as App Message" (+ its menus/buttons)
+    if (interaction.isMessageContextMenuCommand() && interaction.commandName === 'Use as App Message') {
+        try { await require('./commands/appbuilder').appResult.handleUseAsAppMessage(interaction); }
+        catch (err) { console.error('[Use as App Message]', err); const m = { content: '❌ Something went wrong.', flags: 64 }; (interaction.deferred || interaction.replied ? interaction.editReply(m) : interaction.reply(m)).catch(() => {}); }
+        return;
+    }
+    // /appbuilder messages panel (buttons, dropdowns and pop-ups)
+    if (interaction.customId?.startsWith('abmp_')) {
+        try { await require('./commands/appbuilder').appResult.handleMessagesPanel(interaction); }
+        catch (err) {
+            if (err.code !== 10062 && err.code !== 40060) console.error('[abmp]', err);
+            if (!interaction.replied && !interaction.deferred) await interaction.reply({ content: '❌ Something went wrong — run `/appbuilder messages` again.', flags: 64 }).catch(() => {});
+        }
+        return;
+    }
+    if (interaction.customId?.startsWith('abctx_')) {
+        try { await require('./commands/appbuilder').appResult.handleCtxComponent(interaction); }
+        catch (err) { if (err.code !== 10062 && err.code !== 40060) console.error('[abctx]', err); }
+        return;
+    }
 
     if (interaction.isChatInputCommand()) {
         // Verification slash commands (/verify, /setup verification)
@@ -5261,6 +5285,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 const reason = accepting ? null : interaction.fields.getTextInputValue('reason');
                 const { text } = appResult.smartFixTemplate(interaction.fields.getTextInputValue('text'), accepting ? 'accepted' : 'declined');
                 const { links, errors } = appResult.parseResultLinks(interaction.fields.getTextInputValue('links'));
+                await appResult.improveLinkLabels(client, links);
 
                 await AppSubmission.findByIdAndUpdate(subId, accepting
                     ? { status: 'passed', passedBy: interaction.user.id, passedAt: new Date() }

@@ -14,7 +14,7 @@
  *   /appbuilder setclosedate           — Set/clear auto-close date on an open form
  *   /appbuilder statusboard            — Post/update the status board
  *   /appbuilder send <form_search>     — Resend Apply button for already-open form
- *   /appbuilder messages <form> <type> — Set the Accepted / Declined / Pending message + links
+ *   /appbuilder messages <form>        — Panel to add/edit the Accepted / Declined / Pending messages + links
  */
 
 'use strict';
@@ -1315,7 +1315,8 @@ async function completeSetup(dmChannel, userId, session, client) {
             .setFooter({ text: 'Use /appbuilder open to post the Apply button' });
         await dmChannel.send({ embeds: [embed] });
         // Last (optional) step: Accepted / Declined / Pending messages + links
-        await dmChannel.send(buildResultMessagesStep(form)).catch(() => {});
+        const panel = mpMainView(form, '📨 **Last step (optional):** set the messages applicants get when they\'re accepted, declined, or when they apply. Skip it to use the defaults — you can change them anytime with `/appbuilder messages`.');
+        await dmChannel.send(panel).catch(() => {});
     } catch (err) {
         console.error('[appbuilder completeSetup]', err);
         await dmChannel.send({ content: '❌ Failed to save form setup. Please try again.' });
@@ -1750,13 +1751,8 @@ module.exports = {
         // ── messages
         .addSubcommand(sub => sub
             .setName('messages')
-            .setDescription('Set the Accepted / Declined / Pending message and links for a form')
+            .setDescription('Add or edit the Accepted / Declined / Pending messages and links for a form')
             .addStringOption(o => o.setName('form_search').setDescription('Part of the form name').setRequired(true).setMaxLength(80))
-            .addStringOption(o => o.setName('type').setDescription('Which message to edit').setRequired(true).addChoices(
-                { name: '✅ Accepted', value: 'accepted' },
-                { name: '❌ Declined', value: 'declined' },
-                { name: '📨 Pending (posted when they submit)', value: 'pending' },
-            ))
         ),
 
     async execute(interaction, client) {
@@ -1767,10 +1763,9 @@ module.exports = {
         // ── messages ──────────────────────────────────────────────────────────
         if (sub === 'messages') {
             const search = interaction.options.getString('form_search');
-            const type   = interaction.options.getString('type');
             const form   = await AppForm.findOne({ name: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } });
             if (!form) return interaction.reply({ content: `❌ No form found matching **${search}**.`, flags: 64 });
-            return interaction.showModal(module.exports.appResult.buildResultTemplateModal(form, type));
+            return interaction.reply({ ...mpMainView(form), flags: 64 });
         }
 
         // ── create ────────────────────────────────────────────────────────────
@@ -2106,7 +2101,7 @@ const RESULT_TYPES = {
 };
 const DEFAULT_RESULT_TEXT = {
     accepted: 'Congratulations {user}! 🎉 Your application for **{form}** has been **accepted**.\n\nA staff member will follow up with your next steps shortly.',
-    declined: 'Hello {user}, unfortunately your application for **{form}** has been **declined** at this time.\n\n**Reason:**\n{reason}\n\nYou may reapply **one more time**. Your next submission will be marked as a resubmission, so please take the feedback above into account.',
+    declined: 'Hello {user}, unfortunately your application for **{form}** has been **declined** at this time.\n\n> **Reason:** {reason}\n\nYou may reapply **one more time**. Your next submission will be marked as a resubmission, so please take the feedback above into account.',
     pending:  'Thanks for applying, {user}! Your application for **{form}** has been received and is now **pending review**.\n\nYou\'ll be notified as soon as a decision has been made.',
 };
 
@@ -2142,6 +2137,19 @@ function staffVars(interaction) {
         staffName: m?.displayName || interaction.user.globalName || interaction.user.username,
         staffRank: rank || null,
     };
+}
+
+// The opposite of smartFixTemplate: shows a saved message in plain words for editing,
+// so staff never see {placeholders}. smartFixTemplate turns it back when they save.
+function friendlyTemplate(text) {
+    return String(text || '')
+        .replace(/\{user\}/gi, '@user')
+        .replace(/\{username\}/gi, '@user')
+        .replace(/\{reason\}/gi, '[reason]')
+        .replace(/\{form\}/gi, '[application name]')
+        .replace(/\{staffname\}/gi, '[your name]')
+        .replace(/\{staffrank\}/gi, '[your rank]')
+        .replace(/\{staff\}/gi, '[your name]');
 }
 
 // Turns a message written the "normal" way into one the bot understands, so staff
@@ -2209,9 +2217,10 @@ function parseResultLinks(raw) {
         let parsed;
         try { parsed = new URL(url); } catch { errors.push(`\`${line.slice(0, 60)}\` — not a valid link`); continue; }
         if (!/^https?:$/.test(parsed.protocol)) { errors.push(`\`${line.slice(0, 60)}\` — must start with https://`); continue; }
-        if (!label) label = /discord\.(gg|com\/invite)/i.test(parsed.href) ? 'Join Server' : parsed.hostname.replace(/^www\./, '');
+        let auto = false;
+        if (!label) { auto = true; label = /discord\.(gg|com\/invite)/i.test(parsed.href) ? 'Join Server' : parsed.hostname.replace(/^www\./, ''); }
         if (links.length >= 10) { errors.push('Only the first 10 links are kept.'); break; }
-        links.push({ label: label.slice(0, 80), url: parsed.href });
+        links.push(auto ? { label: label.slice(0, 80), url: parsed.href, auto } : { label: label.slice(0, 80), url: parsed.href });
     }
     return { links, errors };
 }
@@ -2282,11 +2291,11 @@ function buildResultTemplateModal(form, type) {
                 .setCustomId('text').setLabel('Message (clear it to reset to default)')
                 .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(4000)
                 .setPlaceholder('Just write it normally! Type @user where their name goes' + (type === 'declined' ? ' and "Reason:" where the reason goes.' : '.'))
-                .setValue(tpl.text.slice(0, 4000))),
+                .setValue(friendlyTemplate(tpl.text).slice(0, 4000))),
             new ActionRowBuilder().addComponents(new TextInputBuilder()
-                .setCustomId('links').setLabel('Link buttons: Label | URL (one per line)')
+                .setCustomId('links').setLabel('Links (one per line — names are automatic)')
                 .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(2000)
-                .setPlaceholder('Main Server | https://discord.gg/abc123\nRoblox Group | https://www.roblox.com/communities/13827902')
+                .setPlaceholder('https://discord.gg/abc123\nOptional custom name: Staff Server | https://discord.gg/abc123')
                 .setValue(resultLinksToText(tpl.links).slice(0, 2000))),
         );
 }
@@ -2303,9 +2312,9 @@ function buildReviewModal(customId, title, form, type, { withReason = false } = 
         new ActionRowBuilder().addComponents(new TextInputBuilder()
             .setCustomId('text').setLabel('Message to applicant (edit for this one only)')
             .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
-            .setValue(tpl.text.slice(0, 4000))),
+            .setValue(friendlyTemplate(tpl.text).slice(0, 4000))),
         new ActionRowBuilder().addComponents(new TextInputBuilder()
-            .setCustomId('links').setLabel('Link buttons: Label | URL (optional)')
+            .setCustomId('links').setLabel('Links (optional, one per line)')
             .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(2000)
             .setPlaceholder('Main Server | https://discord.gg/abc123')
             .setValue(resultLinksToText(tpl.links).slice(0, 2000))),
@@ -2324,20 +2333,305 @@ async function handleResultTemplateModal(interaction) {
     const raw = interaction.fields.getTextInputValue('text').trim();
     const { text, changes } = raw ? smartFixTemplate(raw, type) : { text: '', changes: [] };
     const { links, errors } = parseResultLinks(interaction.fields.getTextInputValue('links'));
+    await interaction.deferReply({ flags: 64 });
+    await improveLinkLabels(interaction.client, links);
     const reset = !text || text === DEFAULT_RESULT_TEXT[type];
     await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}`]: { text: reset ? '' : text, links } } });
 
     const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction) };
     if (!vars.staffRank) vars.staffRank = 'Your Rank';
     const preview = buildResultPayload(type, reset ? DEFAULT_RESULT_TEXT[type] : text, links, vars);
-    return interaction.reply({
+    return interaction.editReply({
         content: `✅ **${RESULT_TYPES[type].title.slice(2)}** message saved for **${form.name}**${reset ? ' (using the default text)' : ''}.` +
             (changes.length ? `\n🪄 I tidied it up for you: ${changes.join(', ')}.` : '') +
             (errors.length ? `\n⚠️ Some links were skipped:\n${errors.join('\n')}` : '') +
             '\n\n**Preview** (this is what the applicant will see in their ticket — you show up as the applicant here):',
         ...preview,
-        flags: 64,
     });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Right-click a message → Apps → "Use as App Message"
+// Staff write the message normally in Discord (links and all), then save it as a
+// form's Accepted / Declined / Pending message without any copy-pasting.
+// ─────────────────────────────────────────────────────────────────────────────
+const { ContextMenuCommandBuilder, ApplicationCommandType } = require('discord.js');
+const appMessageContextCommand = new ContextMenuCommandBuilder()
+    .setName('Use as App Message')
+    .setType(ApplicationCommandType.Message)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild);
+
+const ctxSessions = new Map(); // userId -> { text, links, formId, formName, type }
+
+// Better button names for bare links (server invites get the server's real name)
+async function improveLinkLabels(client, links) {
+    for (const l of links) {
+        if (!l.auto) continue;
+        try {
+            const u = new URL(l.url);
+            if (/discord\.(gg|com\/invite)/i.test(l.url)) {
+                const inv = await client.fetchInvite(l.url).catch(() => null);
+                l.label = inv?.guild?.name ? `Join ${inv.guild.name}`.slice(0, 80) : 'Join Server';
+            } else if (/roblox\.com$/i.test(u.hostname.replace(/^www\./, '')) && /\/(communities|groups)\//i.test(u.pathname)) l.label = 'Roblox Group';
+            else if (/roblox\.com$/i.test(u.hostname.replace(/^www\./, '')) && /\/games\//i.test(u.pathname)) l.label = 'Play on Roblox';
+            else if (/docs\.google\.com|forms\.gle/i.test(u.hostname)) l.label = /forms/i.test(l.url) ? 'Open Form' : 'Open Document';
+            else if (/youtube\.com|youtu\.be/i.test(u.hostname)) l.label = 'Watch Video';
+        } catch {}
+        delete l.auto;
+    }
+    for (const l of links) delete l.auto;
+    return links;
+}
+
+// Pulls links that sit on their own line out of a message and turns them into buttons.
+// Supports: "https://…", "Label: https://…", "Label | https://…", "Label - https://…", "[Label](https://…)"
+function splitMessageLinks(raw) {
+    const keep = [], linkLines = [];
+    for (const line of String(raw || '').split('\n')) {
+        const s = line.trim().replace(/^[-•*>]\s*/, '');
+        const md = s.match(/^\[([^\]]{1,80})\]\(<?(\S+?)>?\)$/);
+        const lab = s.match(/^(.{1,80}?)\s*(?:\||:|-|–|—)\s*<?((?:https?:\/\/|discord\.gg\/)\S+?)>?$/i);
+        const bare = s.match(/^<?((?:https?:\/\/|discord\.gg\/)\S+?)>?$/i);
+        if (md) linkLines.push(`${md[1]} | ${md[2]}`);
+        else if (lab && !/https?:$/i.test(lab[1])) linkLines.push(`${lab[1].replace(/\*+/g, '').trim()} | ${lab[2]}`);
+        else if (bare) linkLines.push(bare[1]);
+        else keep.push(line);
+    }
+    const { links, errors } = parseResultLinks(linkLines.join('\n'));
+    return { text: keep.join('\n').replace(/\n{3,}$/,'').trim(), links, errors };
+}
+
+function ctxView(session, forms, interaction) {
+    const typeLabel = { accepted: '✅ Accepted', declined: '❌ Declined', pending: '📨 Pending' };
+    const ready = session.formId && session.type;
+    const rows = [
+        new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+            .setCustomId(`abctx_form_${interaction.user.id}`).setPlaceholder('1️⃣ Which application form?')
+            .addOptions(forms.slice(0, 25).map(f => ({ label: f.name.slice(0, 100), value: String(f._id), default: String(f._id) === session.formId })))),
+        new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+            .setCustomId(`abctx_type_${interaction.user.id}`).setPlaceholder('2️⃣ Which message is this?')
+            .addOptions(Object.entries(typeLabel).map(([v, label]) => ({ label, value: v, default: v === session.type })))),
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`abctx_save_${interaction.user.id}`).setLabel('💾 Save').setStyle(ButtonStyle.Success).setDisabled(!ready),
+            new ButtonBuilder().setCustomId(`abctx_cancel_${interaction.user.id}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary)),
+    ];
+    const fixed = smartFixTemplate(session.text, session.type || 'accepted');
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: session.formName || 'Your Application', reason: 'Your answers were too short.', ...staffVars(interaction) };
+    if (!vars.staffRank) vars.staffRank = 'Your Rank';
+    const preview = buildResultPayload(session.type || 'accepted', fixed.text, session.links, vars);
+    return {
+        content: `📝 **Save this as an application message** — pick the form and which message it is, then press **Save**.\n` +
+            (session.links.length ? `🔗 Found **${session.links.length}** link${session.links.length > 1 ? 's' : ''} — they'll show as buttons.\n` : '') +
+            (fixed.changes.length ? `🪄 ${fixed.changes.join(', ')}.\n` : '') +
+            (session.errors?.length ? `⚠️ Skipped: ${session.errors.join(', ')}\n` : '') +
+            `\n**Preview:**`,
+        embeds: preview.embeds,
+        components: [...preview.components, ...rows].slice(0, 5),
+    };
+}
+
+async function handleUseAsAppMessage(interaction) {
+    const { AppForm } = require('../db');
+    const msg = interaction.targetMessage;
+    const raw = (msg.content || msg.embeds?.[0]?.description || '').trim();
+    if (!raw) return interaction.reply({ content: '❌ That message has no text I can use.', flags: 64 });
+    const forms = await AppForm.find().sort({ createdAt: -1 }).limit(25);
+    if (!forms.length) return interaction.reply({ content: '❌ There are no application forms yet. Create one with `/appbuilder create` first.', flags: 64 });
+    const { text, links, errors } = splitMessageLinks(raw);
+    await interaction.deferReply({ flags: 64 });
+    await improveLinkLabels(interaction.client, links);
+    const session = { text, links, errors, formId: null, formName: null, type: null, forms: forms.map(f => ({ _id: String(f._id), name: f.name })) };
+    ctxSessions.set(interaction.user.id, session);
+    setTimeout(() => { if (ctxSessions.get(interaction.user.id) === session) ctxSessions.delete(interaction.user.id); }, 15 * 60 * 1000).unref?.();
+    return interaction.editReply(ctxView(session, session.forms, interaction));
+}
+
+async function handleCtxComponent(interaction) {
+    const [, action, ownerId] = interaction.customId.split('_');
+    if (interaction.user.id !== ownerId) return interaction.reply({ content: '❌ This isn\'t your menu.', flags: 64 });
+    const session = ctxSessions.get(ownerId);
+    if (!session) return interaction.update({ content: '⌛ This expired. Right-click the message → Apps → **Use as App Message** again.', embeds: [], components: [] });
+    if (action === 'cancel') { ctxSessions.delete(ownerId); return interaction.update({ content: '👍 Cancelled. Nothing was saved.', embeds: [], components: [] }); }
+    if (action === 'form') { session.formId = interaction.values[0]; session.formName = session.forms.find(f => f._id === session.formId)?.name; }
+    if (action === 'type') session.type = interaction.values[0];
+    if (action === 'save') {
+        const { AppForm } = require('../db');
+        const form = await AppForm.findById(session.formId).catch(() => null);
+        if (!form) return interaction.update({ content: '❌ That form no longer exists.', embeds: [], components: [] });
+        const { text } = smartFixTemplate(session.text, session.type);
+        await AppForm.updateOne({ _id: session.formId }, { $set: { [`resultMessages.${session.type}`]: { text, links: session.links } } });
+        ctxSessions.delete(ownerId);
+        const view = ctxView(session, session.forms, interaction);
+        return interaction.update({
+            content: `✅ Saved as the **${RESULT_TYPES[session.type].title.slice(2)}** message for **${form.name}**. Staff will see it pre-filled when they ${session.type === 'pending' ? 'get new applications' : session.type === 'accepted' ? 'press ✅ Pass' : 'press ❌ Decline'}.\n\n**Preview:**`,
+            embeds: view.embeds, components: view.components.slice(0, view.components.length - 3),
+        });
+    }
+    return interaction.update(ctxView(session, session.forms, interaction));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// /appbuilder messages — one panel per form to Add/Edit the Accepted, Declined
+// and Pending messages and their link buttons (added one at a time).
+// Everything needed is in the button IDs, so the panel keeps working after restarts.
+// IDs: abmp_<action>_<formId>[_<type>[_<index>]]
+// ─────────────────────────────────────────────────────────────────────────────
+const MP_TYPES = [
+    { key: 'accepted', emoji: '✅', name: 'Accepted', when: 'when staff press ✅ Pass' },
+    { key: 'declined', emoji: '❌', name: 'Declined', when: 'when staff press ❌ Decline' },
+    { key: 'pending',  emoji: '📨', name: 'Pending',  when: 'automatically when someone submits' },
+];
+const mpType = k => MP_TYPES.find(t => t.key === k);
+
+function mpMainView(form, note) {
+    const embed = new EmbedBuilder()
+        .setTitle(`📨 Result messages — ${form.name}`.slice(0, 256))
+        .setColor(0x9B59B6)
+        .setDescription(
+            'These are posted in the applicant\'s **ticket** (or their DMs if they have no ticket).\n' +
+            'Just **write normally**: type `@user` where their name goes and `Reason:` where the decline reason goes. ' +
+            'Under "Regards," you can write `user` and `rank` and the reviewer\'s name and rank are filled in.');
+    for (const t of MP_TYPES) {
+        const saved = form.resultMessages?.[t.key] || {};
+        const custom = !!(saved.text && saved.text.trim());
+        const links = Array.isArray(saved.links) ? saved.links : [];
+        const plain = friendlyTemplate(saved.text || '').replace(/\n+/g, ' ');
+        const snippet = custom ? plain.slice(0, 160) + (plain.length > 160 ? '…' : '') : '*Using the default message*';
+        embed.addFields({
+            name: `${t.emoji} ${t.name} — ${custom ? '✏️ Custom' : 'Default'}`,
+            value: `${snippet}\n🔗 ${links.length ? links.map(l => `[${l.label}](${l.url})`).join(' • ').slice(0, 700) : 'No links'}\n-# Sent ${t.when}`.slice(0, 1024),
+        });
+    }
+    embed.setFooter({ text: 'Run /appbuilder messages again anytime to change these.' });
+    const id = String(form._id);
+    const has = k => !!form.resultMessages?.[k]?.text?.trim();
+    return {
+        content: note || '',
+        embeds: [embed],
+        components: [
+            new ActionRowBuilder().addComponents(MP_TYPES.map(t => new ButtonBuilder()
+                .setCustomId(`abmp_msg_${id}_${t.key}`)
+                .setLabel(`${has(t.key) ? '✏️ Edit' : '➕ Add'} ${t.name}`)
+                .setStyle(has(t.key) ? ButtonStyle.Primary : ButtonStyle.Success))),
+            new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+                .setCustomId(`abmp_links_${id}`).setPlaceholder('🔗 Add or edit link buttons for…')
+                .addOptions(MP_TYPES.map(t => ({ label: `${t.name} message links`, value: t.key, emoji: '🔗',
+                    description: `${(form.resultMessages?.[t.key]?.links || []).length} link(s)` })))),
+            new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+                .setCustomId(`abmp_preview_${id}`).setPlaceholder('👁️ Preview what the applicant sees…')
+                .addOptions(MP_TYPES.map(t => ({ label: `Preview ${t.name}`, value: t.key, emoji: t.emoji })))),
+            new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId(`abmp_done_${id}`).setLabel('✅ Done').setStyle(ButtonStyle.Secondary)),
+        ],
+    };
+}
+
+function mpLinksView(form, type, sel, note) {
+    const t = mpType(type);
+    const links = form.resultMessages?.[type]?.links || [];
+    const id = String(form._id);
+    const embed = new EmbedBuilder()
+        .setTitle(`🔗 ${t.name} message links — ${form.name}`.slice(0, 256))
+        .setColor(0x5865f2)
+        .setDescription((links.length
+            ? links.map((l, i) => `**${i + 1}.** ${i === sel ? '👉 ' : ''}[${l.label}](${l.url})`).join('\n')
+            : '*No links yet.* Press **➕ Add link** to add one, like a server invite or the Roblox group.') +
+            '\n\n-# Each link shows as a button under the message. Up to 10.');
+    const rows = [];
+    if (links.length) rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+        .setCustomId(`abmp_pick_${id}_${type}`).setPlaceholder('Pick a link to edit or remove')
+        .addOptions(links.map((l, i) => ({ label: `${i + 1}. ${l.label}`.slice(0, 100), value: String(i), description: l.url.slice(0, 100), default: i === sel })))));
+    const s = Number.isInteger(sel) ? sel : 'x';
+    rows.push(new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`abmp_addlink_${id}_${type}`).setLabel('➕ Add link').setStyle(ButtonStyle.Success).setDisabled(links.length >= 10),
+        new ButtonBuilder().setCustomId(`abmp_editlink_${id}_${type}_${s}`).setLabel('✏️ Edit').setStyle(ButtonStyle.Primary).setDisabled(!Number.isInteger(sel)),
+        new ButtonBuilder().setCustomId(`abmp_dellink_${id}_${type}_${s}`).setLabel('🗑️ Remove').setStyle(ButtonStyle.Danger).setDisabled(!Number.isInteger(sel)),
+        new ButtonBuilder().setCustomId(`abmp_back_${id}`).setLabel('⬅️ Back').setStyle(ButtonStyle.Secondary)));
+    return { content: note || '', embeds: [embed], components: rows };
+}
+
+function mpTextModal(form, type) {
+    const t = mpType(type);
+    const tpl = getResultTemplate(form, type);
+    return new ModalBuilder().setCustomId(`abmp_textmodal_${form._id}_${type}`).setTitle(`${t.name} message`.slice(0, 45))
+        .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder()
+            .setCustomId('text').setLabel('Message (clear it to use the default)')
+            .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(4000)
+            .setPlaceholder('Type @user where their name goes' + (type === 'declined' ? ' and "Reason:" where the reason goes' : ''))
+            .setValue(friendlyTemplate(tpl.text).slice(0, 4000))));
+}
+
+function mpLinkModal(form, type, idx) {
+    const link = Number.isInteger(idx) ? form.resultMessages?.[type]?.links?.[idx] : null;
+    const name = new TextInputBuilder().setCustomId('name').setLabel('Button name (optional, blank = automatic)')
+        .setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(80).setPlaceholder('e.g. Staff Server');
+    const url = new TextInputBuilder().setCustomId('url').setLabel('Link').setStyle(TextInputStyle.Short).setRequired(true)
+        .setMaxLength(500).setPlaceholder('e.g. https://discord.gg/abc123');
+    if (link) { name.setValue(link.label); url.setValue(link.url); }
+    return new ModalBuilder().setCustomId(`abmp_linkmodal_${form._id}_${type}_${link ? idx : 'new'}`)
+        .setTitle(link ? 'Edit link' : 'Add link')
+        .addComponents(new ActionRowBuilder().addComponents(name), new ActionRowBuilder().addComponents(url));
+}
+
+async function handleMessagesPanel(interaction) {
+    const { AppForm } = require('../db');
+    const [, action, formId, type, rawIdx] = interaction.customId.split('_');
+    const form = await AppForm.findById(formId).catch(() => null);
+    if (!form) {
+        const gone = { content: '❌ That form no longer exists.', embeds: [], components: [] };
+        return interaction.isModalSubmit() || interaction.isMessageComponent() ? interaction.update(gone).catch(() => interaction.reply({ ...gone, flags: 64 })) : interaction.reply({ ...gone, flags: 64 });
+    }
+    const save = async (t, data) => {
+        await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${t}`]: data } });
+        form.resultMessages = { ...(form.resultMessages || {}), [t]: data };
+    };
+    const current = t => ({ text: form.resultMessages?.[t]?.text || '', links: [...(form.resultMessages?.[t]?.links || [])] });
+
+    switch (action) {
+        case 'msg':     return interaction.showModal(mpTextModal(form, type));
+        case 'back':    return interaction.update(mpMainView(form));
+        case 'done':    return interaction.update({ content: '👍 All saved! Run `/appbuilder messages` again anytime to make changes.', embeds: [], components: [] });
+        case 'links':   return interaction.update(mpLinksView(form, interaction.values[0]));
+        case 'pick':    return interaction.update(mpLinksView(form, type, Number(interaction.values[0])));
+        case 'addlink': return interaction.showModal(mpLinkModal(form, type, null));
+        case 'editlink':return interaction.showModal(mpLinkModal(form, type, Number(rawIdx)));
+        case 'dellink': {
+            const c = current(type); const [gone] = c.links.splice(Number(rawIdx), 1);
+            await save(type, c);
+            return interaction.update(mpLinksView(form, type, null, gone ? `🗑️ Removed **${gone.label}**.` : ''));
+        }
+        case 'preview': {
+            const t = interaction.values[0];
+            const tpl = getResultTemplate(form, t);
+            const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction) };
+            if (!vars.staffRank) vars.staffRank = 'Your Rank';
+            await interaction.update(mpMainView(form)); // reset the dropdown
+            return interaction.followUp({ content: `👁️ **${mpType(t).name}** preview — you appear as the applicant, and the reason is an example:`, ...buildResultPayload(t, tpl.text, tpl.links, vars), flags: 64 });
+        }
+        case 'textmodal': {
+            const raw = interaction.fields.getTextInputValue('text').trim();
+            const { text, changes } = raw ? smartFixTemplate(raw, type) : { text: '', changes: [] };
+            const reset = !text || text === DEFAULT_RESULT_TEXT[type];
+            await save(type, { text: reset ? '' : text, links: current(type).links });
+            return interaction.update(mpMainView(form,
+                `✅ **${mpType(type).name}** message ${reset ? 'reset to the default' : 'saved'}.` +
+                (changes.length ? `\n🪄 I tidied it up for you: ${changes.join(', ')}.` : '') +
+                '\nUse **👁️ Preview** to see exactly what applicants get.'));
+        }
+        case 'linkmodal': {
+            const name = interaction.fields.getTextInputValue('name').trim().replace(/\|/g, '/');
+            const url = interaction.fields.getTextInputValue('url').trim();
+            const { links: parsed, errors } = parseResultLinks(name ? `${name} | ${url}` : url);
+            if (!parsed.length) return interaction.update(mpLinksView(form, type, null, `⚠️ That link didn't work: ${errors[0] || 'not a valid link'}. Links should start with https://`));
+            await improveLinkLabels(interaction.client, parsed);
+            const c = current(type);
+            const editing = rawIdx !== 'new' && c.links[Number(rawIdx)];
+            if (editing) c.links[Number(rawIdx)] = parsed[0];
+            else if (c.links.length < 10) c.links.push(parsed[0]);
+            await save(type, c);
+            return interaction.update(mpLinksView(form, type, null, `✅ ${editing ? 'Updated' : 'Added'} **${parsed[0].label}**.`));
+        }
+    }
 }
 
 // Final step of create/setup: lets the creator set the 3 messages right away
@@ -2352,6 +2646,7 @@ function buildResultMessagesStep(form) {
                 `(or DMs them if they have no ticket). A **Pending** message is posted when they submit.\n\n` +
                 `Click a button and **write or paste your message normally**. Type \`@user\` where their name goes and \`Reason:\` where the reason goes; ` +
                 `I'll fill those in automatically. You can also add **link buttons** (server invites, group link, etc.).\n\n` +
+                `💡 **Easiest way:** write the message in any channel like a normal Discord message (links included), then **right-click it → Apps → Use as App Message**.\n\n` +
                 `Skip this to use the default messages. You can change them anytime with \`/appbuilder messages\`.`)
             .addFields(
                 { name: '✅ Accepted', value: status('accepted'), inline: true },
@@ -2380,7 +2675,10 @@ async function handleResultMessagesButton(interaction) {
     return interaction.showModal(buildResultTemplateModal(form, type));
 }
 
+module.exports.appMessageContextCommand = appMessageContextCommand;
 module.exports.appResult = {
+    friendlyTemplate, handleMessagesPanel, mpMainView, mpLinksView,
+    handleUseAsAppMessage, handleCtxComponent, splitMessageLinks, improveLinkLabels,
     buildResultMessagesStep, handleResultMessagesButton, smartFixTemplate, staffVars,
     RESULT_TYPES, DEFAULT_RESULT_TEXT, getResultTemplate, renderResultText, parseResultLinks,
     buildResultPayload, findApplicantTicketChannel, deliverAppResult, describeDelivery,
