@@ -1314,6 +1314,8 @@ async function completeSetup(dmChannel, userId, session, client) {
             )
             .setFooter({ text: 'Use /appbuilder open to post the Apply button' });
         await dmChannel.send({ embeds: [embed] });
+        // Last (optional) step: Accepted / Declined / Pending messages + links
+        await dmChannel.send(buildResultMessagesStep(form)).catch(() => {});
     } catch (err) {
         console.error('[appbuilder completeSetup]', err);
         await dmChannel.send({ content: '❌ Failed to save form setup. Please try again.' });
@@ -2119,11 +2121,80 @@ function getResultTemplate(form, type) {
 
 function renderResultText(text, vars) {
     return String(text)
-        .replace(/\{user\}/gi,     vars.userId  ? `<@${vars.userId}>`  : 'there')
-        .replace(/\{username\}/gi, vars.username || 'there')
-        .replace(/\{form\}/gi,     vars.form     || 'this application')
-        .replace(/\{reason\}/gi,   vars.reason   || 'No reason given.')
-        .replace(/\{staff\}/gi,    vars.staffId  ? `<@${vars.staffId}>` : 'a staff member');
+        .replace(/\{user\}/gi,      vars.userId  ? `<@${vars.userId}>`  : 'there')
+        .replace(/\{username\}/gi,  vars.username || 'there')
+        .replace(/\{form\}/gi,      vars.form     || 'this application')
+        .replace(/\{reason\}/gi,    vars.reason   || 'No reason given.')
+        .replace(/\{staffname\}/gi, vars.staffName || vars.staffTag || 'Kavià Café Staff')
+        .replace(/\{staffrank\}/gi, vars.staffRank || 'Staff Team')
+        .replace(/\{staff\}/gi,     vars.staffId  ? `<@${vars.staffId}>` : 'a staff member');
+}
+
+// Reviewer's display name + rank (their highest "hoisted" role, i.e. the rank shown in the member list)
+function staffVars(interaction) {
+    const m = interaction.member;
+    const roles = m?.roles?.cache ? [...m.roles.cache.values()].filter(r => r.id !== m.guild?.id) : [];
+    const rank = (roles.filter(r => r.hoist).sort((a, b) => b.position - a.position)[0]
+               || roles.sort((a, b) => b.position - a.position)[0])?.name;
+    return {
+        staffId:   interaction.user.id,
+        staffTag:  interaction.user.tag,
+        staffName: m?.displayName || interaction.user.globalName || interaction.user.username,
+        staffRank: rank || null,
+    };
+}
+
+// Turns a message written the "normal" way into one the bot understands, so staff
+// don't need to know the {placeholders}. Returns { text, changes: [plain-English notes] }.
+function smartFixTemplate(input, type) {
+    let text = String(input || '').replace(/\r\n/g, '\n');
+    const changes = [];
+    const note = c => { if (!changes.includes(c)) changes.push(c); };
+
+    // Applicant mention: @user, @applicant, [user], <user>, (user), [name of applicant] …
+    const userRx = /@(?:user|applicant|username|name|member|them)\b|[\[<(](?:user|applicant|username|applicant'?s? name|name of (?:the )?applicant|their name|ping|@user)[\]>)]/gi;
+    if (userRx.test(text)) { text = text.replace(userRx, '{user}'); note('`@user` → pings the applicant'); }
+
+    // Reason line: "Reason: insert reason…", "| Reason: [reason]", "Reason: xxx"
+    let reasonFixed = false;
+    text = text.split('\n').map(line => {
+        const m = line.match(/^\s*[|>]?\s*\**\s*reason\s*\**\s*[:\-–]\s*\**\s*(.*)$/i);
+        if (m && !/\{reason\}/i.test(line) && (m[1].trim() === '' || /insert|reason here|put|type|write|^\[.*\]$|^<.*>$|^\(.*\)$|^x+$|^\.{2,}$|^_+$|failure|^n\/?a$/i.test(m[1].trim()))) {
+            reasonFixed = true; return '> **Reason:** {reason}';
+        }
+        return line;
+    }).join('\n');
+    const reasonRx = /\[(?:insert )?reason[^\]]*\]|<(?:insert )?reason[^>]*>|\((?:insert )?reason(?: here)?\)|insert reason(?: (?:for|of) (?:failure|declin\w*|denial))?(?: here)?/gi;
+    if (reasonRx.test(text)) { text = text.replace(reasonRx, '{reason}'); reasonFixed = true; }
+    if (reasonFixed) note('the reason spot → filled with the reason you type when declining');
+
+    // "| quote" lines → Discord quote bar
+    if (/^\s*\|\s?/m.test(text)) { text = text.replace(/^\s*\|\s?/gm, '> '); note('`|` lines → quote bar'); }
+
+    // Signature after "Regards," / "Sincerely," etc: "user"/"name" → reviewer name, "rank" → reviewer rank
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+        if (!/^\s*\**\s*(kind |best |warm )?(regards|sincerely|best|thanks|thank you|cheers|signed|from)\b.*,?\s*\**\s*$/i.test(lines[i])) continue;
+        for (let j = i + 1; j < Math.min(lines.length, i + 5); j++) {
+            const w = lines[j].trim().replace(/^[\[<(]|[\]>)]$/g, '').replace(/\*/g, '').trim().toLowerCase();
+            if (/^(user|name|your name|staff|staff name|username|@user|\{user\}|reviewer|signature)$/.test(w)) { lines[j] = '{staffname}'; note('signature name → the reviewer\'s name'); }
+            else if (/^(rank|your rank|role|your role|position|title|staff rank)$/.test(w)) { lines[j] = '{staffrank}'; note('signature rank → the reviewer\'s rank'); }
+        }
+    }
+    text = lines.join('\n');
+
+    // Application name
+    const formRx = /\[(?:application|form|app)(?: name)?\]|<(?:application|form|app)(?: name)?>|\((?:application|form) name\)/gi;
+    if (formRx.test(text)) { text = text.replace(formRx, '{form}'); note('`[application name]` → the form\'s name'); }
+
+    // Declined messages must always show the reason somewhere
+    if (type === 'declined' && !/\{reason\}/i.test(text) && text.trim()) {
+        text = text.trimEnd() + '\n\n> **Reason:** {reason}';
+        note('added a **Reason** line at the end (declines always show the reason)');
+    }
+    // Collapse 3+ blank lines into one blank line
+    if (/\n{4,}/.test(text)) text = text.replace(/\n{4,}/g, '\n\n\n');
+    return { text, changes };
 }
 
 // "Label | URL" per line (a bare URL also works). Returns { links, errors }.
@@ -2210,7 +2281,7 @@ function buildResultTemplateModal(form, type) {
             new ActionRowBuilder().addComponents(new TextInputBuilder()
                 .setCustomId('text').setLabel('Message (clear it to reset to default)')
                 .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(4000)
-                .setPlaceholder('Use {user} {username} {form} {staff}' + (type === 'declined' ? ' {reason}' : ''))
+                .setPlaceholder('Just write it normally! Type @user where their name goes' + (type === 'declined' ? ' and "Reason:" where the reason goes.' : '.'))
                 .setValue(tpl.text.slice(0, 4000))),
             new ActionRowBuilder().addComponents(new TextInputBuilder()
                 .setCustomId('links').setLabel('Link buttons: Label | URL (one per line)')
@@ -2250,23 +2321,67 @@ async function handleResultTemplateModal(interaction) {
     const form = await AppForm.findById(formId).catch(() => null);
     if (!form) return interaction.reply({ content: '❌ That form no longer exists.', flags: 64 });
 
-    const text = interaction.fields.getTextInputValue('text').trim();
+    const raw = interaction.fields.getTextInputValue('text').trim();
+    const { text, changes } = raw ? smartFixTemplate(raw, type) : { text: '', changes: [] };
     const { links, errors } = parseResultLinks(interaction.fields.getTextInputValue('links'));
     const reset = !text || text === DEFAULT_RESULT_TEXT[type];
     await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}`]: { text: reset ? '' : text, links } } });
 
-    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Example reason', staffId: interaction.user.id, staffTag: interaction.user.tag };
+    const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', ...staffVars(interaction) };
+    if (!vars.staffRank) vars.staffRank = 'Your Rank';
     const preview = buildResultPayload(type, reset ? DEFAULT_RESULT_TEXT[type] : text, links, vars);
     return interaction.reply({
         content: `✅ **${RESULT_TYPES[type].title.slice(2)}** message saved for **${form.name}**${reset ? ' (using the default text)' : ''}.` +
+            (changes.length ? `\n🪄 I tidied it up for you: ${changes.join(', ')}.` : '') +
             (errors.length ? `\n⚠️ Some links were skipped:\n${errors.join('\n')}` : '') +
-            '\n\n**Preview** (this is what the applicant will see in their ticket):',
+            '\n\n**Preview** (this is what the applicant will see in their ticket — you show up as the applicant here):',
         ...preview,
         flags: 64,
     });
 }
 
+// Final step of create/setup: lets the creator set the 3 messages right away
+function buildResultMessagesStep(form) {
+    const status = type => (form?.resultMessages?.[type]?.text ? '✏️ custom' : 'default');
+    return {
+        embeds: [new EmbedBuilder()
+            .setTitle('📨 Last step (optional): Result messages')
+            .setColor(0x5865f2)
+            .setDescription(
+                `When you **Pass** or **Decline** an application for **${form.name}**, the bot posts a message in the applicant's ticket ` +
+                `(or DMs them if they have no ticket). A **Pending** message is posted when they submit.\n\n` +
+                `Click a button and **write or paste your message normally**. Type \`@user\` where their name goes and \`Reason:\` where the reason goes; ` +
+                `I'll fill those in automatically. You can also add **link buttons** (server invites, group link, etc.).\n\n` +
+                `Skip this to use the default messages. You can change them anytime with \`/appbuilder messages\`.`)
+            .addFields(
+                { name: '✅ Accepted', value: status('accepted'), inline: true },
+                { name: '❌ Declined', value: status('declined'), inline: true },
+                { name: '📨 Pending',  value: status('pending'),  inline: true },
+            )],
+        components: [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`abresmsg_${form._id}_accepted`).setLabel('✅ Accepted message').setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId(`abresmsg_${form._id}_declined`).setLabel('❌ Declined message').setStyle(ButtonStyle.Danger),
+            new ButtonBuilder().setCustomId(`abresmsg_${form._id}_pending`).setLabel('📨 Pending message').setStyle(ButtonStyle.Primary),
+            new ButtonBuilder().setCustomId(`abresmsg_${form._id}_done`).setLabel('Use defaults / Done').setStyle(ButtonStyle.Secondary),
+        )],
+    };
+}
+
+// Buttons from the step above
+async function handleResultMessagesButton(interaction) {
+    const { AppForm } = require('../db');
+    const [, formId, type] = interaction.customId.split('_');
+    if (type === 'done') {
+        return interaction.update({ components: [] }).then(() =>
+            interaction.followUp({ content: '👍 All set! Use `/appbuilder open` to post the Apply button, and `/appbuilder messages` to change these messages later.' }));
+    }
+    const form = await AppForm.findById(formId).catch(() => null);
+    if (!form) return interaction.reply({ content: '❌ That form no longer exists.' });
+    return interaction.showModal(buildResultTemplateModal(form, type));
+}
+
 module.exports.appResult = {
+    buildResultMessagesStep, handleResultMessagesButton, smartFixTemplate, staffVars,
     RESULT_TYPES, DEFAULT_RESULT_TEXT, getResultTemplate, renderResultText, parseResultLinks,
     buildResultPayload, findApplicantTicketChannel, deliverAppResult, describeDelivery,
     buildResultTemplateModal, buildReviewModal, handleResultTemplateModal,

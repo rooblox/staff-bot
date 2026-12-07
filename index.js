@@ -1765,6 +1765,12 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
             if (await handleBuilderInteraction(interaction, client)) return;
         }
 
+        // ========== New-form final step: Accepted/Declined/Pending message buttons ==========
+        if (interaction.customId.startsWith('abresmsg_')) {
+            await require('./commands/appbuilder').appResult.handleResultMessagesButton(interaction);
+            return;
+        }
+
         const handled = await handleRankButton(interaction, client);
         if (handled) return;
 
@@ -5253,7 +5259,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 const form = await AppForm.findById(sub.formId).catch(() => null);
 
                 const reason = accepting ? null : interaction.fields.getTextInputValue('reason');
-                const text   = interaction.fields.getTextInputValue('text');
+                const { text } = appResult.smartFixTemplate(interaction.fields.getTextInputValue('text'), accepting ? 'accepted' : 'declined');
                 const { links, errors } = appResult.parseResultLinks(interaction.fields.getTextInputValue('links'));
 
                 await AppSubmission.findByIdAndUpdate(subId, accepting
@@ -5274,7 +5280,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 const result = await appResult.deliverAppResult(client, {
                     type: accepting ? 'accepted' : 'declined',
                     form, userId: sub.userId, text, links,
-                    vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, staffId: interaction.user.id, staffTag: interaction.user.tag },
+                    vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, ...appResult.staffVars(interaction) },
                 });
 
                 await interaction.editReply({ content:
