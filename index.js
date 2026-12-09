@@ -1,7 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-const { Client, Collection, GatewayIntentBits, EmbedBuilder, REST, Routes, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, UserSelectMenuBuilder, ChannelType, PermissionFlagsBits } = require('discord.js');
+const { Client, Collection, GatewayIntentBits, EmbedBuilder, REST, Routes, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, UserSelectMenuBuilder, ChannelType, PermissionFlagsBits, Partials } = require('discord.js');
 const { connectDB, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, DeptConfigCache, Resignation, RobloxLink, SessionReminder, AppDMSession } = require('./db');
 const { createServer, handleRankButton } = require('./server');
 const { initScheduleSystem, handleScheduleInteraction, handleSessionRecap, sessionRecapCommand, checkAndSendReminders, getCurrentWeekStart } = require('./commands/sesschedule');
@@ -48,8 +48,14 @@ const client = new Client({
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildMembers
     ],
-    partials: ['CHANNEL']
+    // Real Partials values (the old 'CHANNEL' string is ignored by discord.js v14),
+    // so DMs — like Roblox username replies for pay — still arrive after a restart
+    partials: [Partials.Channel, Partials.Message]
 });
+
+// One failed Discord call should never take the whole bot down
+client.on('error', err => console.error('❌ Discord client error:', err));
+process.on('unhandledRejection', err => console.error('❌ Unhandled promise rejection:', err));
 
 client.dmLogChannels = new Map();
 client.commands = new Collection();
@@ -1470,6 +1476,20 @@ client.on('interactionCreate', async interaction => {
         catch (err) { console.error('[Use as App Message]', err); const m = { content: '❌ Something went wrong.', flags: 64 }; (interaction.deferred || interaction.replied ? interaction.editReply(m) : interaction.reply(m)).catch(() => {}); }
         return;
     }
+    // Monthly staff session pay (/pay-calculate) — buttons, dropdowns and forms
+    if (interaction.customId?.startsWith('spay_')) {
+        const pay = client.commands.get('pay-calculate');
+        try {
+            if (interaction.isButton()) await pay.handleButton(interaction, client);
+            else if (interaction.isStringSelectMenu()) await pay.handleSelectMenu(interaction, client);
+            else if (interaction.isModalSubmit()) await pay.handleModal(interaction, client);
+        } catch (err) {
+            if (err.code !== 10062 && err.code !== 40060) console.error('[staffpay]', err);
+            if (!interaction.replied && !interaction.deferred) await interaction.reply({ content: '❌ Something went wrong with pay — try again.', flags: 64 }).catch(() => {});
+        }
+        return;
+    }
+
     // /appbuilder messages panel (buttons, dropdowns and pop-ups)
     if (interaction.customId?.startsWith('abmp_')) {
         try { await require('./commands/appbuilder').appResult.handleMessagesPanel(interaction); }
@@ -5391,6 +5411,12 @@ client.on('guildMemberRemove', async member => {
 client.on('messageCreate', async message => {
     if (message.author.bot) return;
 
+    // Roblox username replies for staff pay (only DMs that look like a username, from someone we asked)
+    if (!message.guild) {
+        try { if (await client.commands.get('pay-calculate')?.handleDM(message, client)) return; }
+        catch (err) { console.error('[staffpay] DM handling failed:', err); }
+    }
+
     // Verification — DM question answers and channel-format submissions
     if (await handleVerificationMessage(message, client).catch(() => false)) return;
 
@@ -5659,6 +5685,9 @@ client.once('ready', async () => {
         status: 'online'
     });
     console.log('✅ Default status set');
+
+    // Staff pay: 2-week Roblox group payout reminders
+    try { client.commands.get('pay-calculate')?.startFollowUpLoop(client); } catch (err) { console.error('[staffpay] follow-up loop failed to start:', err); }
 
     const rest = new REST({ version: '10' }).setToken(process.env.TOKEN);
 

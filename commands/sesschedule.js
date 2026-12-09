@@ -637,32 +637,65 @@ async function postWeeklyHostSummary(client) {
         noSignup.sort((a, b)  => a.displayName.localeCompare(b.displayName));
         noShows.sort((a, b)   => name(a).localeCompare(name(b)));
 
-        const fmt = (arr, fn) => arr.length ? arr.map(fn).join('\n') : '*None*';
+        // Each embed section holds 1024 characters max — trim with "…and N more" so the recap always posts
+        const fmt = (arr, fn) => {
+            if (!arr.length) return '*None*';
+            const lines = arr.map(fn);
+            let out = '';
+            for (let i = 0; i < lines.length; i++) {
+                const more = `\n…and ${lines.length - i} more`;
+                if ((out ? out.length + 1 : 0) + lines[i].length + (i < lines.length - 1 ? more.length : 0) > 1024) return out + more;
+                out += (out ? '\n' : '') + lines[i];
+            }
+            return out;
+        };
+
+        // 💰 Session pay: what each host earned this week + their total so far this month
+        let money = () => '';
+        try {
+            const pay = require('./pay-calculate');
+            const monthSoFar = await pay.monthToDate();
+            const weekNet = {};
+            for (const s of allSessions) {
+                const when = s.sessionFireAt ? new Date(s.sessionFireAt) : null;
+                if (!when || when < pay.PAY_START) continue;
+                const w = weekNet[s.hostId] ||= { hosted: 0, noShows: 0 };
+                if (s.status === 'finished') w.hosted++;
+                if (s.status === 'auto_cancelled') w.noShows++;
+            }
+            money = id => {
+                const w = weekNet[id], m = monthSoFar[id];
+                if (!w && !m) return '';
+                const net = w ? w.hosted * pay.PAY_PER_SESSION - w.noShows * pay.NO_SHOW_DEDUCTION : 0;
+                return ` · 💰 ${net >= 0 ? '+' : '−'}${Math.abs(net)} R$ this week (${m ? m.net : 0} R$ this month)`;
+            };
+        } catch (err) { console.error('[sesschedule] pay totals unavailable:', err.message); }
 
         const embed = new EmbedBuilder()
             .setTitle('📊  Weekly Session Hosting Recap')
             .setDescription(
                 `Week of **${weekStart}** — recap before the schedule resets.\n` +
-                `Minimum expected: **${MIN_SESSIONS_PER_WEEK} hosted sessions**.`
+                `Minimum expected: **${MIN_SESSIONS_PER_WEEK} hosted sessions**.\n` +
+                `💰 Pay: **+5 R$** per hosted session, **−10 R$** per no-show (paid monthly).`
             )
             .setColor(0x5865F2)
             .addFields(
                 {
                     name: `✅ Met minimum (${MIN_SESSIONS_PER_WEEK}+) — ${hosted.length} staff`,
                     value: fmt(hosted, ({ member, finished, total, autoCancelled }) =>
-                        `<@${member.id}> — ${finished} hosted${total > finished ? ` (${total - finished} not finished)` : ''}${autoCancelled > 0 ? ` ⚠️ ${autoCancelled} no-show${autoCancelled > 1 ? 's' : ''}` : ''}`),
+                        `<@${member.id}> — ${finished} hosted${total > finished ? ` (${total - finished} not finished)` : ''}${autoCancelled > 0 ? ` ⚠️ ${autoCancelled} no-show${autoCancelled > 1 ? 's' : ''}` : ''}${money(member.id)}`),
                     inline: false
                 },
                 {
                     name: `🟡 Partially hosted (1–${MIN_SESSIONS_PER_WEEK - 1}) — ${partial.length} staff`,
                     value: fmt(partial, ({ member, finished, total, autoCancelled }) =>
-                        `<@${member.id}> — ${finished} hosted${total > finished ? ` / ${total} claimed` : ''}${autoCancelled > 0 ? ` ⚠️ ${autoCancelled} no-show${autoCancelled > 1 ? 's' : ''}` : ''}`),
+                        `<@${member.id}> — ${finished} hosted${total > finished ? ` / ${total} claimed` : ''}${autoCancelled > 0 ? ` ⚠️ ${autoCancelled} no-show${autoCancelled > 1 ? 's' : ''}` : ''}${money(member.id)}`),
                     inline: false
                 },
                 {
                     name: `🔴 Signed up but hosted 0 — ${noSession.length} staff`,
                     value: fmt(noSession, ({ member, total, autoCancelled }) =>
-                        `<@${member.id}> — ${total} claim${total !== 1 ? 's' : ''} (none finished)${autoCancelled > 0 ? ` ⚠️ ${autoCancelled} auto-cancelled` : ''}`),
+                        `<@${member.id}> — ${total} claim${total !== 1 ? 's' : ''} (none finished)${autoCancelled > 0 ? ` ⚠️ ${autoCancelled} auto-cancelled` : ''}${money(member.id)}`),
                     inline: false
                 },
                 {

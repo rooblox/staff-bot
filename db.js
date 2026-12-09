@@ -490,4 +490,44 @@ const verifySetupPingSchema = new mongoose.Schema({
 }, { versionKey: false });
 const VerifySetupPing = mongoose.model('VerifySetupPing', verifySetupPingSchema);
 
-module.exports = { connectDB, StaffRecord, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, AppForm, AppSubmission, AppStatusBoard, AppTicketWatch, Giveaway, DeptConfigCache, Resignation, SchedulePost, RobloxLink, SessionReminder, TrainingProgress, AppDMSession, VerifyConfig, VerifyRequest, VerifySetupPing };
+// ── Staff session pay (/pay-calculate) ─────────────────────────────────────────
+// The current pay review — kept in MongoDB so a bot restart doesn't wipe it
+const paySessionSchema = new mongoose.Schema({
+    key:       { type: String, required: true, unique: true }, // always 'current'
+    initiator: { type: String, default: null },
+    period:    { type: Object, default: null },  // { name, start, end }
+    records:   { type: Object, default: {} },    // userId → pay record
+    pending:   { type: Object, default: {} },    // userId → { reviewChannelId, reviewMessageId }
+    updatedAt: { type: Date, default: Date.now }
+}, { minimize: false });
+const PaySession = mongoose.models.PaySession || mongoose.model('PaySession', paySessionSchema);
+
+// Roblox usernames remembered between pay months
+const staffRobloxUsernameSchema = new mongoose.Schema({
+    userId:         { type: String, required: true, unique: true },
+    robloxUsername: { type: String, required: true },
+    robloxUserId:   { type: Number, default: null },
+    updatedAt:      { type: Date, default: Date.now }
+});
+const StaffRobloxUsername = mongoose.models.StaffRobloxUsername || mongoose.model('StaffRobloxUsername', staffRobloxUsernameSchema);
+
+// Pay follow-ups: 'group_wait' (14-day Roblox group rule) and 'username' (waiting on a username)
+const payFollowUpSchema = new mongoose.Schema({
+    kind:        { type: String, enum: ['group_wait', 'username'], required: true },
+    memberId:    { type: String, required: true },
+    requesterId: { type: String, required: true },
+    amount:      { type: Number, default: null },
+    dueAt:       { type: Date, default: null },
+    done:        { type: Boolean, default: false },
+    createdAt:   { type: Date, default: Date.now }
+});
+const PayFollowUp = mongoose.models.PayFollowUp || mongoose.model('PayFollowUp', payFollowUpSchema);
+
+// Pay settings (the auto-created review channel)
+const payConfigSchema = new mongoose.Schema({
+    key:             { type: String, required: true, unique: true }, // 'staffpay'
+    reviewChannelId: { type: String, default: null }
+});
+const PayConfig = mongoose.models.PayConfig || mongoose.model('PayConfig', payConfigSchema);
+
+module.exports = { connectDB, StaffRecord, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, AppForm, AppSubmission, AppStatusBoard, AppTicketWatch, Giveaway, DeptConfigCache, Resignation, SchedulePost, RobloxLink, SessionReminder, TrainingProgress, AppDMSession, VerifyConfig, VerifyRequest, VerifySetupPing, PaySession, StaffRobloxUsername, PayFollowUp, PayConfig };
