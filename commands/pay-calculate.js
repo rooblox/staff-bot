@@ -184,24 +184,34 @@ async function getSavedRoblox(userId) {
 }
 
 // ── Review channel (created automatically, private to HR | Leadership) ──
-async function getReviewChannel(client) {
+let reviewChannelPromise = null; // so two checks at the same moment can't create two channels
+function getReviewChannel(client) {
+    if (!reviewChannelPromise) reviewChannelPromise = findOrCreateReviewChannel(client).finally(() => { reviewChannelPromise = null; });
+    return reviewChannelPromise;
+}
+
+async function findOrCreateReviewChannel(client) {
     const cfg = await PayConfig.findOne({ key: 'staffpay' }).lean().catch(() => null);
     if (cfg?.reviewChannelId) {
         const ch = await client.channels.fetch(cfg.reviewChannelId).catch(() => null);
         if (ch) {
-            if (!ch.permissionOverwrites?.cache?.has(BOT_PERMS_ROLE_ID)) {
+            if (!ch.permissionOverwrites?.cache?.has(BOT_PERMS_ROLE_ID) && ch.guild?.roles?.cache?.has(BOT_PERMS_ROLE_ID)) {
                 await ch.permissionOverwrites?.edit(BOT_PERMS_ROLE_ID, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true }).catch(() => {});
             }
             return ch;
         }
     }
-    const guild = await client.guilds.fetch(STAFF_GUILD_ID).catch(() => null);
+    // Put it next to the session request channel (where HR | Leadership already works);
+    // fall back to the Staff Team server if that channel can't be found
+    const req = await client.channels.fetch('1568027695718080552').catch(() => null);
+    const guild = req?.guild || await client.guilds.fetch(STAFF_GUILD_ID).catch(() => null);
     if (!guild) return null;
-    let parent = null;
-    try {
-        const req = await client.channels.fetch('1568027695718080552').catch(() => null); // session request channel
-        if (req?.guildId === guild.id) parent = req.parentId || null;
-    } catch {}
+    const parent = req?.parentId || null;
+
+    // Only add roles that exist in this server — an unknown role makes Discord reject the whole channel
+    const roles = await guild.roles.fetch().catch(() => null);
+    const viewers = [LEADERSHIP_ROLE_ID, BOT_PERMS_ROLE_ID].filter(id => roles?.has(id));
+    const allow = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory];
     const ch = await guild.channels.create({
         name: REVIEW_CHANNEL_NAME,
         type: ChannelType.GuildText,
@@ -209,21 +219,25 @@ async function getReviewChannel(client) {
         topic: 'Monthly staff pay review — runs automatically on the 1st, or use /pay-calculate. Only HR | Leadership and bot perms can see this.',
         permissionOverwrites: [
             { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-            { id: LEADERSHIP_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-            { id: BOT_PERMS_ROLE_ID,  allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
-            { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages] },
+            ...viewers.map(id => ({ id, allow })),
+            { id: client.user.id, allow: [...allow, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ManageMessages] },
         ],
-    }).catch(err => { console.error('[staffpay] Could not create review channel:', err.message); return null; });
+    }).catch(err => { console.error(`[staffpay] Could not create #${REVIEW_CHANNEL_NAME} in ${guild.name}:`, err.message); return null; });
+    if (ch && !viewers.length) console.warn(`[staffpay] #${REVIEW_CHANNEL_NAME} created in ${guild.name}, but neither the HR | Leadership nor bot perms role exists there — only admins can see it`);
     if (ch) await PayConfig.findOneAndUpdate({ key: 'staffpay' }, { reviewChannelId: ch.id }, { upsert: true }).catch(() => {});
     return ch;
 }
 
 async function isLeadership(client, userId) {
-    try {
-        const guild = await client.guilds.fetch(STAFF_GUILD_ID);
-        const m = await guild.members.fetch(userId).catch(() => null);
-        return !!m && (m.roles.cache.has(LEADERSHIP_ROLE_ID) || m.roles.cache.has(BOT_PERMS_ROLE_ID) || m.permissions.has(PermissionFlagsBits.Administrator));
-    } catch { return false; }
+    const guildIds = new Set([STAFF_GUILD_ID]);
+    const req = await client.channels.fetch('1568027695718080552').catch(() => null);
+    if (req?.guildId) guildIds.add(req.guildId);
+    for (const gid of guildIds) {
+        const guild = await client.guilds.fetch(gid).catch(() => null);
+        const m = guild ? await guild.members.fetch(userId).catch(() => null) : null;
+        if (m && (m.roles.cache.has(LEADERSHIP_ROLE_ID) || m.roles.cache.has(BOT_PERMS_ROLE_ID) || m.permissions.has(PermissionFlagsBits.Administrator))) return true;
+    }
+    return false;
 }
 
 // ── Roblox username DMs ──
@@ -998,6 +1012,10 @@ module.exports = {
             runFollowUps(client).catch(err => console.error('[staffpay] Follow-up check failed:', err));
             autoMonthlyRun(client).catch(err => console.error('[staffpay] Monthly auto-run failed:', err));
         };
+        // Make sure #staff-pay-review exists right away (not only on the first pay run)
+        getReviewChannel(client)
+            .then(ch => console.log(ch ? `✅ Staff pay review channel ready: #${ch.name} (${ch.id})` : '⚠️ Staff pay review channel could not be created — the bot needs Manage Channels in the Staff Team server'))
+            .catch(err => console.error('[staffpay] review channel check failed:', err.message));
         run();
         setInterval(run, FOLLOWUP_CHECK_MS);
         console.log('✅ Staff pay follow-up reminders running');

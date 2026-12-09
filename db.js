@@ -101,6 +101,7 @@ const loaSchema = new mongoose.Schema({
     logChannelId: String,
     createdAt: Date,
     approvedAt: Date,
+    returnedAt: Date,           // when the LOA was closed (used to exempt staff from the session quota)
     returnReminderSent: Boolean,
     autoDeleteAt: Date
 }, { versionKey: false });

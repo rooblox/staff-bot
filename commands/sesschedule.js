@@ -20,7 +20,7 @@ const {
     ModalBuilder, TextInputBuilder, TextInputStyle,
     AttachmentBuilder, SlashCommandBuilder
 } = require('discord.js');
-const { Session, SchedulePost } = require('../db');
+const { Session, SchedulePost, LOA } = require('../db');
 const path = require('path');
 
 // ─── /sessionrecap slash command definition ───────────────────────────────────
@@ -612,9 +612,40 @@ async function postWeeklyHostSummary(client) {
         const noSession   = []; // signed up but 0 finished
         const noSignup    = []; // didn't sign up at all
         const noShows     = []; // had at least one auto_cancelled session
+        const onLoa       = []; // on LOA for any part of the week and didn't meet the minimum → exempt
+
+        // Who was on LOA during this week (any department, approved / extended / returned)
+        const weekStartDate = new Date(`${weekStart}T05:00:00Z`);              // Monday ~midnight New York
+        const weekEndDate   = new Date(weekStartDate.getTime() + 7 * 86400000);
+        const loaByUser = {};
+        try {
+            const loas = await LOA.find({
+                userId: { $in: staffMembers.map(m => m.id) },
+                status: { $in: ['approved', 'extended', 'returned'] },
+            }).lean();
+            for (const l of loas) {
+                const from = l.approvedAt || l.createdAt;
+                const active = l.status === 'approved' || l.status === 'extended';
+                const to = active ? null : (l.returnedAt || l.returnDateParsed || from);
+                if (!from || new Date(from) >= weekEndDate) continue;      // started after this week
+                if (to && new Date(to) < weekStartDate) continue;           // ended before this week
+                (loaByUser[l.userId] ||= []).push({ from, to, active, department: l.department, returnDate: l.returnDate });
+            }
+        } catch (err) { console.error('[sesschedule] LOA lookup failed:', err.message); }
+        const ts = d => `<t:${Math.floor(new Date(d).getTime() / 1000)}:d>`;
+        const loaText = id => (loaByUser[id] || []).map(l =>
+            `${l.department ? `${l.department} ` : ''}LOA ${ts(l.from)} → ${l.active ? (l.returnDate ? `returns ${l.returnDate}` : 'still on LOA') : ts(l.to)}`).join(', ');
 
         for (const member of staffMembers) {
             const stats = hostMap[member.id];
+            if (stats && stats.autoCancelled > 0) {
+                noShows.push({ member, autoCancelled: stats.autoCancelled });
+            }
+            // On LOA this week and under the minimum → exempt instead of listed as missing it
+            if (loaByUser[member.id] && !(stats && stats.finished >= MIN_SESSIONS_PER_WEEK)) {
+                onLoa.push({ member, finished: stats?.finished || 0 });
+                continue;
+            }
             if (!stats) {
                 noSignup.push(member);
             } else if (stats.finished >= MIN_SESSIONS_PER_WEEK) {
@@ -623,9 +654,6 @@ async function postWeeklyHostSummary(client) {
                 partial.push({ member, finished: stats.finished, total: stats.total, autoCancelled: stats.autoCancelled });
             } else {
                 noSession.push({ member, total: stats.total, autoCancelled: stats.autoCancelled });
-            }
-            if (stats && stats.autoCancelled > 0) {
-                noShows.push({ member, autoCancelled: stats.autoCancelled });
             }
         }
 
@@ -636,6 +664,7 @@ async function postWeeklyHostSummary(client) {
         noSession.sort((a, b) => name(a).localeCompare(name(b)));
         noSignup.sort((a, b)  => a.displayName.localeCompare(b.displayName));
         noShows.sort((a, b)   => name(a).localeCompare(name(b)));
+        onLoa.sort((a, b)     => name(a).localeCompare(name(b)));
 
         // Each embed section holds 1024 characters max — trim with "…and N more" so the recap always posts
         const fmt = (arr, fn) => {
@@ -701,6 +730,12 @@ async function postWeeklyHostSummary(client) {
                 {
                     name: `⬛ No sign-up at all — ${noSignup.length} staff`,
                     value: fmt(noSignup, m => `<@${m.id}>`),
+                    inline: false
+                },
+                {
+                    name: `🏖️ On LOA — exempt from the minimum — ${onLoa.length} staff`,
+                    value: fmt(onLoa, ({ member, finished }) =>
+                        `<@${member.id}> — ${loaText(member.id)}${finished ? ` · ${finished} hosted` : ''}${money(member.id)}`),
                     inline: false
                 },
                 {

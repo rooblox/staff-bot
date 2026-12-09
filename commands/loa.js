@@ -202,7 +202,7 @@ async function scheduleLoaAutoDelete(loaId, client, deptConfig, delay) {
                 const msg = await loaChannel.messages.fetch(loa.messageId).catch(() => null);
                 if (msg) await msg.delete().catch(() => {});
             } catch {}
-            await LOA.findByIdAndUpdate(loaId, { status: 'returned' });
+            await LOA.findByIdAndUpdate(loaId, { status: 'returned', returnedAt: new Date() });
 
             // Delete LOA roles
             try {
