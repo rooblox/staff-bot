@@ -526,7 +526,9 @@ const PayFollowUp = mongoose.models.PayFollowUp || mongoose.model('PayFollowUp',
 // Pay settings (the auto-created review channel)
 const payConfigSchema = new mongoose.Schema({
     key:             { type: String, required: true, unique: true }, // 'staffpay'
-    reviewChannelId: { type: String, default: null }
+    reviewChannelId: { type: String, default: null },
+    lastRunMonth:    { type: String, default: null }, // last full month reviewed, e.g. 'December 2026'
+    lastAutoAttempt: { type: String, default: null }  // last month the 1st-of-month auto-run tried
 });
 const PayConfig = mongoose.models.PayConfig || mongoose.model('PayConfig', payConfigSchema);
 

@@ -17,6 +17,8 @@ const { Session, PaySession, StaffRobloxUsername, PayFollowUp, PayConfig, Roblox
 
 const STAFF_GUILD_ID     = '1434556801096876034'; // Kavià | Staff Team (sessions are claimed here)
 const LEADERSHIP_ROLE_ID = '1439608585381478471'; // HR | Leadership (same role that approves sessions)
+const BOT_PERMS_ROLE_ID  = '1484973859513045224'; // "bot perms" in the Staff Team server — pinged on the monthly auto-run
+const AUTO_RUN_HOUR_ET   = 10;                    // auto-run on the 1st of each month at 10 AM New York time
 const REVIEW_CHANNEL_NAME = 'staff-pay-review';   // created automatically the first time
 
 const PAY_PER_SESSION   = 5;
@@ -186,7 +188,12 @@ async function getReviewChannel(client) {
     const cfg = await PayConfig.findOne({ key: 'staffpay' }).lean().catch(() => null);
     if (cfg?.reviewChannelId) {
         const ch = await client.channels.fetch(cfg.reviewChannelId).catch(() => null);
-        if (ch) return ch;
+        if (ch) {
+            if (!ch.permissionOverwrites?.cache?.has(BOT_PERMS_ROLE_ID)) {
+                await ch.permissionOverwrites?.edit(BOT_PERMS_ROLE_ID, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true }).catch(() => {});
+            }
+            return ch;
+        }
     }
     const guild = await client.guilds.fetch(STAFF_GUILD_ID).catch(() => null);
     if (!guild) return null;
@@ -199,10 +206,11 @@ async function getReviewChannel(client) {
         name: REVIEW_CHANNEL_NAME,
         type: ChannelType.GuildText,
         parent,
-        topic: 'Monthly staff pay review — /pay-calculate. Only HR | Leadership can see this.',
+        topic: 'Monthly staff pay review — runs automatically on the 1st, or use /pay-calculate. Only HR | Leadership and bot perms can see this.',
         permissionOverwrites: [
             { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
             { id: LEADERSHIP_ROLE_ID, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
+            { id: BOT_PERMS_ROLE_ID,  allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
             { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageMessages] },
         ],
     }).catch(err => { console.error('[staffpay] Could not create review channel:', err.message); return null; });
@@ -214,7 +222,7 @@ async function isLeadership(client, userId) {
     try {
         const guild = await client.guilds.fetch(STAFF_GUILD_ID);
         const m = await guild.members.fetch(userId).catch(() => null);
-        return !!m && (m.roles.cache.has(LEADERSHIP_ROLE_ID) || m.permissions.has(PermissionFlagsBits.Administrator));
+        return !!m && (m.roles.cache.has(LEADERSHIP_ROLE_ID) || m.roles.cache.has(BOT_PERMS_ROLE_ID) || m.permissions.has(PermissionFlagsBits.Administrator));
     } catch { return false; }
 }
 
@@ -559,6 +567,83 @@ function deductionSelect(userId, name) {
     };
 }
 
+// Builds the pay review for a period and posts it in the review channel.
+// Used by /pay-calculate and by the automatic run on the 1st. Returns a message for whoever started it.
+async function runPayReview(client, { period, end, initiatorTag, pingRoleIds, progress }) {
+    await loadSession();
+    const guild = await client.guilds.fetch(STAFF_GUILD_ID).catch(() => null);
+    if (!guild) return '❌ Could not reach the Staff Team server.';
+    const byHost = await sessionsByHost(period.start, end);
+    // Only people who hosted or no-showed get a card (cancelling early alone doesn't)
+    const hostIds = Object.keys(byHost).filter(id => byHost[id].hosted.length || byHost[id].noShows.length);
+    if (!hostIds.length) return (`ℹ️ Nobody hosted (or no-showed) a session in **${period.name}**, so there's no pay to review.`);
+
+    const reviewChannel = await getReviewChannel(client);
+    if (!reviewChannel) return ('❌ I couldn\'t find or create the review channel. Check I have **Manage Channels** in the Staff Team server.');
+
+    if (progress) await progress(`⏳ Calculating session pay for **${hostIds.length}** staff member(s) for **${period.name}**...`);
+
+    paySession = {};
+    paySessionInitiator = initiatorTag;
+    paySessionPeriod = { name: period.name, start: period.start, end };
+    for (const id of hostIds) paySession[id] = await buildMemberRecord(client, guild, id, byHost[id]);
+    // Sort: most paid first
+    paySession = Object.fromEntries(Object.entries(paySession).sort((a, b) => b[1].finalPay - a[1].finalPay || a[1].displayName.localeCompare(b[1].displayName)));
+    pendingRobloxRequests.clear();
+    sessionLoaded = true;
+    await saveSession();
+
+    const records = Object.values(paySession);
+    const totalPay = records.reduce((n, r) => n + r.finalPay, 0);
+    const totalNoShows = records.reduce((n, r) => n + r.sessions.noShows, 0);
+    await reviewChannel.send({
+        content: pingRoleIds.map(r => `<@&${r}>`).join(' '),
+        embeds: [new EmbedBuilder()
+            .setTitle(`💰 Monthly Session Pay Review — ${period.name}`)
+            .setDescription(
+                `Pay has been calculated for **${records.length}** staff member(s) from <t:${Math.floor(new Date(period.start).getTime() / 1000)}:D> to <t:${Math.floor(end.getTime() / 1000)}:D>.\n\n` +
+                `• **+${PAY_PER_SESSION} R$** for every session hosted\n• **−${NO_SHOW_DEDUCTION} R$** for every no-show (didn't confirm in time)\n• Cancelling ahead of time costs nothing · co-hosts aren't paid\n\n` +
+                `Use **✏️ Override Pay**, **🏖️ Set LOA** or **➕ Add Deduction** to adjust a card, then press **✅ Finalize & Send DMs** at the bottom.`)
+            .addFields(
+                { name: '💵 Total (before changes)', value: `${totalPay} R$`, inline: true },
+                { name: '✅ Sessions hosted', value: `${records.reduce((n, r) => n + r.sessions.hosted, 0)}`, inline: true },
+                { name: '🚨 No-shows', value: `${totalNoShows}`, inline: true },
+            )
+            .setColor(0x9B59B6).setFooter({ text: `Started by ${initiatorTag}` }).setTimestamp()],
+        allowedMentions: { roles: pingRoleIds },
+    });
+
+    let autoAsked = 0;
+    const couldNotDm = [];
+    for (let i = 0; i < records.length; i++) {
+        const record = records[i];
+        const reviewMsg = await reviewChannel.send({ embeds: [buildReviewEmbed(record, i, records.length)], components: [buildReviewButtons(record.userId, record.robloxUsername)] });
+        // Ask anyone with pay owed and no username (or whose account isn't in the group)
+        if (record.finalPay > 0 && (!record.robloxUsername || record.robloxInGroup === false)) {
+            const sent = await sendRobloxRequest(client, record.userId, reviewChannel.id, reviewMsg.id);
+            if (sent) {
+                autoAsked++;
+                await reviewMsg.edit({ components: [buildReviewButtons(record.userId, record.robloxInGroup === false ? null : record.robloxUsername)] }).catch(() => {});
+            } else couldNotDm.push(`<@${record.userId}>`);
+        }
+    }
+    await saveSession();
+
+    await reviewChannel.send({
+        embeds: [new EmbedBuilder().setTitle('📋 All Staff Listed Above')
+            .setDescription('When every card looks right, press the button below to DM everyone their pay breakdown.').setColor(0x2ECC71)],
+        components: [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('spay_finalize').setLabel('✅ Finalize & Send DMs').setStyle(ButtonStyle.Success))],
+    });
+
+    // Remember full months only, so a "this month so far" preview doesn't block the automatic run
+    if (end >= period.end) await PayConfig.findOneAndUpdate({ key: 'staffpay' }, { lastRunMonth: period.name }, { upsert: true }).catch(() => {});
+    return (
+        `✅ Pay review for **${period.name}** posted in <#${reviewChannel.id}>! Review each card, then press **Finalize & Send DMs**.` +
+        (autoAsked ? `\n🎮 Asked **${autoAsked}** staff member(s) for their Roblox username by DM — their cards update as they answer.` : '\n🎮 Everyone owed pay already has a saved Roblox username.') +
+        (couldNotDm.length ? `\n⚠️ Couldn't DM (DMs closed): ${couldNotDm.join(', ')} — ask them directly, then use **🎮 Request Roblox Username** on their card.` : ''));
+}
+
 const expired = interaction => interaction.reply({ content: '❌ This pay review has ended or expired. Run `/pay-calculate` again.', ephemeral: true });
 
 module.exports = {
@@ -576,83 +661,14 @@ module.exports = {
         if (!await isLeadership(client, interaction.user.id)) {
             return interaction.editReply('❌ Only **HR | Leadership** can run pay.');
         }
-        await loadSession();
-        const guild = await client.guilds.fetch(STAFF_GUILD_ID).catch(() => null);
-        if (!guild) return interaction.editReply('❌ Could not reach the Staff Team server.');
-
         const period = monthWindow(interaction.options.getString('month') === 'this' ? 0 : -1);
         const end = period.end > new Date() ? new Date() : period.end;
         if (end <= period.start) {
             return interaction.editReply(`❌ Session pay starts counting on <t:${Math.floor(PAY_START.getTime() / 1000)}:D>, so there's nothing to pay for **${period.name}** yet.`);
         }
 
-        const byHost = await sessionsByHost(period.start, end);
-        // Only people who hosted or no-showed get a card (cancelling early alone doesn't)
-        const hostIds = Object.keys(byHost).filter(id => byHost[id].hosted.length || byHost[id].noShows.length);
-        if (!hostIds.length) return interaction.editReply(`ℹ️ Nobody hosted (or no-showed) a session in **${period.name}**, so there's no pay to review.`);
-
-        const reviewChannel = await getReviewChannel(client);
-        if (!reviewChannel) return interaction.editReply('❌ I couldn\'t find or create the review channel. Check I have **Manage Channels** in the Staff Team server.');
-
-        await interaction.editReply(`⏳ Calculating session pay for **${hostIds.length}** staff member(s) for **${period.name}**...`);
-
-        paySession = {};
-        paySessionInitiator = interaction.user.tag;
-        paySessionPeriod = { name: period.name, start: period.start, end };
-        for (const id of hostIds) paySession[id] = await buildMemberRecord(client, guild, id, byHost[id]);
-        // Sort: most paid first
-        paySession = Object.fromEntries(Object.entries(paySession).sort((a, b) => b[1].finalPay - a[1].finalPay || a[1].displayName.localeCompare(b[1].displayName)));
-        pendingRobloxRequests.clear();
-        sessionLoaded = true;
-        await saveSession();
-
-        const records = Object.values(paySession);
-        const totalPay = records.reduce((n, r) => n + r.finalPay, 0);
-        const totalNoShows = records.reduce((n, r) => n + r.sessions.noShows, 0);
-        await reviewChannel.send({
-            content: `<@&${LEADERSHIP_ROLE_ID}>`,
-            embeds: [new EmbedBuilder()
-                .setTitle(`💰 Monthly Session Pay Review — ${period.name}`)
-                .setDescription(
-                    `Pay has been calculated for **${records.length}** staff member(s) from <t:${Math.floor(new Date(period.start).getTime() / 1000)}:D> to <t:${Math.floor(end.getTime() / 1000)}:D>.\n\n` +
-                    `• **+${PAY_PER_SESSION} R$** for every session hosted\n• **−${NO_SHOW_DEDUCTION} R$** for every no-show (didn't confirm in time)\n• Cancelling ahead of time costs nothing · co-hosts aren't paid\n\n` +
-                    `Use **✏️ Override Pay**, **🏖️ Set LOA** or **➕ Add Deduction** to adjust a card, then press **✅ Finalize & Send DMs** at the bottom.`)
-                .addFields(
-                    { name: '💵 Total (before changes)', value: `${totalPay} R$`, inline: true },
-                    { name: '✅ Sessions hosted', value: `${records.reduce((n, r) => n + r.sessions.hosted, 0)}`, inline: true },
-                    { name: '🚨 No-shows', value: `${totalNoShows}`, inline: true },
-                )
-                .setColor(0x9B59B6).setFooter({ text: `Started by ${interaction.user.tag}` }).setTimestamp()],
-            allowedMentions: { roles: [LEADERSHIP_ROLE_ID] },
-        });
-
-        let autoAsked = 0;
-        const couldNotDm = [];
-        for (let i = 0; i < records.length; i++) {
-            const record = records[i];
-            const reviewMsg = await reviewChannel.send({ embeds: [buildReviewEmbed(record, i, records.length)], components: [buildReviewButtons(record.userId, record.robloxUsername)] });
-            // Ask anyone with pay owed and no username (or whose account isn't in the group)
-            if (record.finalPay > 0 && (!record.robloxUsername || record.robloxInGroup === false)) {
-                const sent = await sendRobloxRequest(client, record.userId, reviewChannel.id, reviewMsg.id);
-                if (sent) {
-                    autoAsked++;
-                    await reviewMsg.edit({ components: [buildReviewButtons(record.userId, record.robloxInGroup === false ? null : record.robloxUsername)] }).catch(() => {});
-                } else couldNotDm.push(`<@${record.userId}>`);
-            }
-        }
-        await saveSession();
-
-        await reviewChannel.send({
-            embeds: [new EmbedBuilder().setTitle('📋 All Staff Listed Above')
-                .setDescription('When every card looks right, press the button below to DM everyone their pay breakdown.').setColor(0x2ECC71)],
-            components: [new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId('spay_finalize').setLabel('✅ Finalize & Send DMs').setStyle(ButtonStyle.Success))],
-        });
-
-        await interaction.editReply(
-            `✅ Pay review for **${period.name}** posted in <#${reviewChannel.id}>! Review each card, then press **Finalize & Send DMs**.` +
-            (autoAsked ? `\n🎮 Asked **${autoAsked}** staff member(s) for their Roblox username by DM — their cards update as they answer.` : '\n🎮 Everyone owed pay already has a saved Roblox username.') +
-            (couldNotDm.length ? `\n⚠️ Couldn't DM (DMs closed): ${couldNotDm.join(', ')} — ask them directly, then use **🎮 Request Roblox Username** on their card.` : ''));
+        const result = await runPayReview(client, { period, end, initiatorTag: interaction.user.tag, pingRoleIds: [LEADERSHIP_ROLE_ID], progress: msg => interaction.editReply(msg) });
+        return interaction.editReply(result);
     },
 
     async handleButton(interaction, client) {
@@ -978,12 +994,44 @@ module.exports = {
     },
 
     startFollowUpLoop(client) {
-        const run = () => runFollowUps(client).catch(err => console.error('[staffpay] Follow-up check failed:', err));
+        const run = () => {
+            runFollowUps(client).catch(err => console.error('[staffpay] Follow-up check failed:', err));
+            autoMonthlyRun(client).catch(err => console.error('[staffpay] Monthly auto-run failed:', err));
+        };
         run();
         setInterval(run, FOLLOWUP_CHECK_MS);
         console.log('✅ Staff pay follow-up reminders running');
     },
 };
+
+// On the 1st of each month (from 10 AM New York time) post last month's pay review automatically.
+// Checked every 15 minutes; if the bot was offline on the 1st it catches up as soon as it's back.
+// Skipped if that month was already run (manually or automatically), or a review is still open.
+async function autoMonthlyRun(client) {
+    const ny = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+    if (ny.getDate() === 1 && ny.getHours() < AUTO_RUN_HOUR_ET) return;
+    const period = monthWindow(-1);
+    if (period.end <= period.start) return; // before pay started
+    const cfg = await PayConfig.findOne({ key: 'staffpay' }).lean().catch(() => null);
+    if (cfg?.lastRunMonth === period.name || cfg?.lastAutoAttempt === period.name) return;
+    await PayConfig.findOneAndUpdate({ key: 'staffpay' }, { lastAutoAttempt: period.name }, { upsert: true }).catch(() => {});
+    await loadSession();
+    if (paySession) {
+        console.log(`[staffpay] Auto-run for ${period.name} skipped — a pay review is still open`);
+        const ch = await getReviewChannel(client);
+        await ch?.send({ content: `<@&${BOT_PERMS_ROLE_ID}>`, allowedMentions: { roles: [BOT_PERMS_ROLE_ID] },
+            embeds: [new EmbedBuilder().setTitle(`⏸️ ${period.name} pay not started`)
+                .setDescription('The last pay review was never marked as paid, so I didn\'t start a new one. Finish it (**📨 Mark as Paid**), then run `/pay-calculate`.')
+                .setColor(0xE67E22).setFooter({ text: FOOTER })] }).catch(() => {});
+        return;
+    }
+    const result = await runPayReview(client, { period, end: period.end, initiatorTag: 'Automatic (1st of the month)', pingRoleIds: [BOT_PERMS_ROLE_ID] });
+    console.log(`[staffpay] Auto-run for ${period.name}: ${result.split('\n')[0]}`);
+    if (result.startsWith('ℹ️')) {
+        const ch = await getReviewChannel(client);
+        await ch?.send({ embeds: [new EmbedBuilder().setTitle(`💰 ${period.name} — no session pay`).setDescription(result).setColor(0x95A5A6).setFooter({ text: FOOTER })] }).catch(() => {});
+    }
+}
 
 function applyDeduction(record, label, amount, byTag) {
     record.deductions.push({ label, amount });
