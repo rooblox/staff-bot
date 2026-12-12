@@ -797,9 +797,9 @@ async function postAnnouncement(session) {
         if (bannerAttachment) msgPayload.files = [bannerAttachment];
 
         const msg = await announcementChannel.send(msgPayload);
-        const autoDeleteAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        const autoDeleteAt = new Date(Date.now() + SESSION_POST_LIFETIME_MS);
         await Session.findByIdAndUpdate(session._id, { announcementMessageId: msg.id, announcementChannelId: ANNOUNCEMENT_CHANNEL_ID, sessionStarted: true, status: 'active', autoDeleteAt });
-        scheduleAutoDelete(session._id, msg.id, 24 * 60 * 60 * 1000);
+        scheduleAutoDelete(session._id, msg.id, SESSION_POST_LIFETIME_MS);
         postOrUpdateSessionInfoPanel().catch(() => {}); // refresh panel — session is now active
     } catch (err) { console.error('Error posting announcement:', err); }
 }
@@ -822,6 +822,10 @@ async function sendFinishCheck(sessionId) {
     } catch (err) { console.error('Error sending finish check:', err); }
 }
 
+// Session posts come down 2.5 hours after they go up, even if the host never answers the
+// "Is your session finished?" DM. Pressing "No, still going" pushes this back (see ses_notfinished_).
+const SESSION_POST_LIFETIME_MS = 2.5 * 60 * 60 * 1000;
+
 function scheduleAutoDelete(sessionId, messageId, delay) {
     const MAX_TIMEOUT = 2147483647;
     if (delay > MAX_TIMEOUT) { setTimeout(() => scheduleAutoDelete(sessionId, messageId, delay - MAX_TIMEOUT), MAX_TIMEOUT); return; }
@@ -829,11 +833,15 @@ function scheduleAutoDelete(sessionId, messageId, delay) {
         try {
             const latestSession = await Session.findById(sessionId);
             if (!latestSession || latestSession.status === 'finished' || latestSession.status === 'cancelled') return;
+            // The host said "still going", which moved the removal time later — wait until then
+            const remaining = latestSession.autoDeleteAt ? new Date(latestSession.autoDeleteAt).getTime() - Date.now() : 0;
+            if (remaining > 60 * 1000) return scheduleAutoDelete(sessionId, messageId, remaining);
             const announcementGuild = await client.guilds.fetch(ANNOUNCEMENT_GUILD_ID);
             const announcementChannel = await announcementGuild.channels.fetch(ANNOUNCEMENT_CHANNEL_ID);
             const msg = await announcementChannel.messages.fetch(messageId).catch(() => null);
-            if (msg) await msg.delete().catch(() => {});
+            if (msg) await msg.delete().catch(err => console.error('[session] Could not delete session post:', err.message));
             await Session.findByIdAndUpdate(sessionId, { status: 'finished' });
+            console.log(`[session] Auto-removed session post for ${latestSession.hostId} (host didn't press "finished")`);
         } catch (err) { console.error('Error auto deleting announcement:', err); }
     }, delay);
 }
@@ -955,13 +963,12 @@ async function restoreSessions() {
                 }
             }
             if (session.status === 'active' && session.announcementMessageId) {
-                // On restart, cap auto-delete to 2.5 hours after session fired (not full 24h)
+                // On restart, remove it at its saved time (2.5h after start, later if the host said "still going").
+                // Posts from before this change were saved with a 24h time — cap those at 2.5h after start.
                 const fireAt = new Date(session.sessionFireAt).getTime();
-                const cappedDeleteAt = fireAt + 2.5 * 60 * 60 * 1000;
-                const timeLeft = Math.min(
-                    new Date(session.autoDeleteAt).getTime() - Date.now(),
-                    cappedDeleteAt - Date.now()
-                );
+                const savedDeleteAt = session.autoDeleteAt ? new Date(session.autoDeleteAt).getTime() : fireAt + SESSION_POST_LIFETIME_MS;
+                const deleteAt = savedDeleteAt - fireAt > 23 * 60 * 60 * 1000 ? fireAt + SESSION_POST_LIFETIME_MS : savedDeleteAt;
+                const timeLeft = deleteAt - Date.now();
                 if (timeLeft > 0) scheduleAutoDelete(session._id, session.announcementMessageId, timeLeft);
                 else scheduleAutoDelete(session._id, session.announcementMessageId, 0);
                 const finishCheckDelay = new Date(session.sessionFireAt).getTime() + 25 * 60 * 1000 - Date.now();
@@ -2918,6 +2925,10 @@ if (interaction.customId.startsWith('dmreply_')) {
                 )
                 .setFooter({ text: 'Kavià Café • Session Log' })
                 .setTimestamp()] }); } catch {}
+            // Keep the post up at least 35 more minutes (until after the next check)
+            const extendTo = Math.max(session.autoDeleteAt ? new Date(session.autoDeleteAt).getTime() : 0, Date.now() + 35 * 60 * 1000);
+            await Session.findByIdAndUpdate(sessionId, { autoDeleteAt: new Date(extendTo) }).catch(() => {});
+            if (session.announcementMessageId) scheduleAutoDelete(sessionId, session.announcementMessageId, extendTo - Date.now());
             setTimeout(async () => { await sendFinishCheck(sessionId); }, 25 * 60 * 1000);
             return;
         }
