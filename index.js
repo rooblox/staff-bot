@@ -196,19 +196,6 @@ async function hasBotPermsRole(guildId, userId) {
     } catch { return false; }
 }
 
-async function hasBotPermsRole(guildId, userId) {
-    try {
-        const guild = await client.guilds.fetch(guildId);
-        const member = await guild.members.fetch(userId).catch(() => null);
-        if (!member) return false;
-        for (const dept of Object.values(DEPARTMENTS)) {
-            if (dept.serverId === guildId && member.roles.cache.has(dept.roleId)) return true;
-        }
-        if (guildId === MAIN_GUILD_ID && member.roles.cache.has(REQUIRED_BUTTON_ROLE_ID)) return true;
-        return false;
-    } catch { return false; }
-}
-
 async function sendLOALog(user, title, color, loaId, extraFields = []) {
     try {
         const loa = await LOA.findById(loaId);
@@ -1218,6 +1205,7 @@ async function postWeeklyStats(client) {
         weeklyDiscordJoins = 0;
         weeklyDiscordLeaves = 0;
         weeklyTotalMessages = 0;
+        await saveWeeklyStats();
 
         console.log('✅ Weekly stats posted');
     } catch (err) { console.error('Error posting weekly stats:', err); }
@@ -1349,11 +1337,12 @@ async function restoreWeeklyStats() {
             lastWeekTotalMessages = saved.lastWeekTotalMessages || 0;
             lastWeekRobloxCount = saved.lastWeekRobloxCount || 3947;
             weekStartRobloxCount = saved.weekStartRobloxCount || 3947;
-            console.log('✅ Restored weekly stats from DB');
-        } else {
-            console.log('✅ No saved weekly stats, starting fresh');
+            console.log(`✅ Restored weekly stats from DB (${weeklyTotalMessages} messages, ${weeklyDiscordJoins} joins so far this week)`);
+            return true;
         }
-    } catch (err) { console.error('Error restoring weekly stats:', err); }
+        console.log('✅ No saved weekly stats, starting fresh');
+        return false;
+    } catch (err) { console.error('Error restoring weekly stats:', err); return false; }
 }
 
 async function saveWeeklyStats() {
@@ -5688,7 +5677,7 @@ client.on('messageCreate', async message => {
     }
 });
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
     console.log(`✅ Ready event fired!`);
 
     client.user.setPresence({
@@ -5879,15 +5868,21 @@ client.once('ready', async () => {
     await checkBirthdays();
     setInterval(checkBirthdays, 60 * 60 * 1000);
 
-    // Restore weekly stats
-    await restoreWeeklyStats();
+    // Restore weekly stats — and keep saving them so an update/restart never resets the week
+    const hadSavedStats = await restoreWeeklyStats();
+    setInterval(() => saveWeeklyStats(), 5 * 60 * 1000);
+    process.once('SIGTERM', async () => { // Railway sends this before restarting the bot
+        await saveWeeklyStats();
+        process.exit(0);
+    });
 
     // Roblox group tracker — silently bootstrap last count so restart doesn't fire a fake update
     try {
         const bootCount = await getRobloxGroupCount();
         if (bootCount) {
             lastRobloxMemberCount = bootCount;
-            weekStartRobloxCount  = bootCount;
+            // Only set the start-of-week count the very first time; after that it comes from the DB
+            if (!hadSavedStats) { weekStartRobloxCount = bootCount; await saveWeeklyStats(); }
             // Advance goal past any already-hit milestones
             while (robloxMemberGoal <= bootCount) robloxMemberGoal += 1000;
             console.log(`✅ Roblox group baseline set to ${bootCount}, next goal ${robloxMemberGoal}`);

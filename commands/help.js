@@ -16,7 +16,7 @@ const CATEGORIES = [
     { key: 'roblox', emoji: '🎮', name: 'Roblox Group', blurb: 'Ranking, lookups and account linking',
       cmds: ['changerank', 'grouppromote', 'groupdemote', 'rankterminate', 'lookuproblox', 'linkroblox', 'verify'] },
     { key: 'sessions', emoji: '☕', name: 'Sessions & Shifts', blurb: 'Hosting, recaps and session history',
-      cmds: ['sessionrecap', 'sessionhistory', 'weeklystats'] },
+      cmds: ['sessionrecap', 'sessionhistory', 'weeklystats', 'pay-calculate'] },
     { key: 'training', emoji: '🎓', name: 'Training', blurb: 'Training sessions and onboarding',
       cmds: ['starttraining', 'endtraining', 'trainingrequest', 'trainingstatus', 'botonboarding'] },
     { key: 'loa', emoji: '🌴', name: 'Leave of Absence', blurb: 'Requesting and managing LOAs',
@@ -159,6 +159,44 @@ const SCENARIOS = [
       q: 'While claiming a slot you want a co-host. How do you add them?',
       options: ['Press "➕ Add a Co-Host" and paste their Discord user ID', 'Type @their name in the time box', 'They claim the same slot themselves', '/dm them the time'],
       explain: '**➕ Add a Co-Host** asks for their Discord **user ID** (right-click them → Copy User ID). Choose **No Co-Host** if you\'re hosting alone.' },
+    { cmds: ['hosting'],
+      q: 'You finished hosting, and the bot DMs "🏁 Is your session finished?". What should you press?',
+      options: ['✅ Yes, session is finished', 'Nothing, just ignore it', '❌ No, still going', 'Run /sessionrecap'],
+      explain: '**✅ Yes** takes the session post down right away. If you ignore it, the post stays up until it\'s removed automatically 2.5 hours after it went up.' },
+
+    // ── Session pay ──
+    { cmds: ['pay', 'pay-calculate'],
+      q: 'You hosted 4 sessions this month and had 1 no-show. How much session pay do you get?',
+      options: ['10 R$', '20 R$', '15 R$', '0 R$'],
+      explain: '4 hosted × **5 R$** = 20 R$, minus **10 R$** for the no-show = **10 R$**.' },
+    { cmds: ['pay', 'hosting'],
+      q: 'What counts as a no-show (−10 R$)?',
+      options: ['Not pressing "Yes, I am still hosting" in time, so it auto-cancels', 'Cancelling from Manage My Sessions the day before', 'Having no co-host', 'Ending the session early'],
+      explain: 'A no-show is when you don\'t confirm within 8 minutes of the 10-minute reminder. Cancelling ahead of time from **📋 Manage My Sessions** costs nothing.' },
+    { cmds: ['pay'],
+      q: 'You co-hosted 3 sessions this month but didn\'t host any. How much session pay do you get?',
+      options: ['0 R$', '15 R$', '7 R$', '5 R$'],
+      explain: 'Only the **host** is paid for a session — co-hosting doesn\'t earn session pay.' },
+
+    // ── LOA ──
+    { cmds: ['loaquota', 'loa'],
+      q: 'You were on an approved LOA for half the week and only hosted 1 session. What happens with the weekly minimum?',
+      options: ['You\'re exempt — listed under "On LOA" in the recap', 'You get a strike', 'It counts as a no-show', 'Your LOA is cancelled'],
+      explain: 'Being on an **approved LOA** for any part of the week exempts you from that week\'s minimum. The recap lists you under **🏖️ On LOA**.' },
+    { cmds: ['loaquota', 'loa'],
+      q: 'Your LOA request is still pending. Are you exempt from this week\'s session minimum?',
+      options: ['No — only approved LOAs count', 'Yes, as soon as you submit /loa', 'Only if you tell HR', 'Yes, pending counts as half'],
+      explain: 'Only an **approved** LOA exempts you. Pending or denied ones don\'t.' },
+
+    // ── Application messages ──
+    { cmds: ['appmessages', 'appbuilder'],
+      q: 'You want to change the message applicants get when they\'re declined for an application. What do you use?',
+      options: ['/appbuilder messages', '/application send', '/dm', '/notes'],
+      explain: '`/appbuilder messages` opens a panel to add or edit the **Accepted**, **Declined** and **Pending** messages and their links for that form.' },
+    { cmds: ['appmessages', 'appbuilder'],
+      q: 'In a decline message, how do you mark where the applicant\'s name and the reason go?',
+      options: ['Write @user and Reason: — the bot fills them in', 'You have to type their name each time', 'Use {applicant} and {why}', 'You can\'t include the reason'],
+      explain: 'Just write normally: `@user` becomes a ping of the applicant and `Reason:` gets the reason you type when you press **❌ Decline**.' },
 ];
 
 // Guides for things staff do with buttons instead of slash commands.
@@ -173,14 +211,57 @@ const GUIDES = [
           .setColor(COLOR)
           .setDescription(`Sessions aren't started with a command. Everything happens on the **📅 Weekly Session Schedule** post in <#${SCHEDULE_CHANNEL_ID}>.`)
           .addFields(
-              { name: '1️⃣ Claim a slot', value: 'Click a **day button** on the schedule post. Grey days are already gone. You can claim up to **7** sessions a week; the quota is **2**. First come, first served.' },
+              { name: '1️⃣ Claim a slot', value: 'Click a **day button** on the schedule post. Grey days can no longer be claimed. You can claim up to **7** sessions a week; the quota is **2**. First come, first served.' },
               { name: '2️⃣ Fill in the details', value: '• **Time:** pick a slot (shown in EST, CET and PT)\n• **Shift type:** Regular Shift or Recruitment Shift\n• **Co-host:** ➕ Add a Co-Host (paste their Discord user ID) or No Co-Host\n• **Reminder:** 24 hrs before, 12 hrs before, or 10 min only' },
               { name: '3️⃣ Wait for approval', value: 'HR gets your request. You\'ll get a DM when it\'s **accepted** (with your weekly quota bar) or **declined** (with the reason).' },
               { name: '4️⃣ Confirm 10 minutes before', value: 'The bot DMs you **⏰ Session Starting Soon!** Press **✅ Yes, I am still hosting** within **8 minutes**, or the session is auto-cancelled and logged as a no-show.' },
               { name: '5️⃣ Go live', value: 'At start time the bot posts the announcement with the banner and pings **Sessions Ping**. Head in-game and host!' },
+              { name: '6️⃣ Finish', value: '25 minutes in, the bot DMs you **🏁 Is your session finished?** Press **✅ Yes** when you\'re done and the post comes down. **❌ No, still going** keeps it up and asks again later. If you don\'t answer, the post is removed automatically **2.5 hours** after it went up.' },
               { name: '📋 Need to change something?', value: 'Press **📋 Manage My Sessions** on the schedule post to see your sessions, cancel one, or claim another. The schedule resets every **Sunday at 11 PM EST**.' },
           )
           .setFooter({ text: '☕ Sessions & Shifts • Only you can see this' }) },
+    { key: 'pay', category: 'sessions', emoji: '💰', label: 'How session pay works',
+      description: 'What you earn per session and how no-shows count',
+      aliases: ['pay', 'payment', 'robux', 'paid', 'salary', 'money'],
+      embed: () => new EmbedBuilder()
+          .setTitle('💰 How session pay works')
+          .setColor(COLOR)
+          .setDescription('Staff are paid monthly in Robux for the sessions they **host**.')
+          .addFields(
+              { name: '✅ +5 R$ per session hosted', value: 'Every session you host that goes live counts. Co-hosting doesn\'t earn pay.' },
+              { name: '🚨 −10 R$ per no-show', value: 'A **no-show** is when you don\'t press **✅ Yes, I am still hosting** within 8 minutes of the 10-minute reminder, so the session is auto-cancelled. Pay never goes below 0 for the month.' },
+              { name: '🗓️ Cancelling early is free', value: 'Can\'t make it? Cancel from **📋 Manage My Sessions** on the schedule post ahead of time — no deduction.' },
+              { name: '📊 Track your earnings', value: 'The weekly host recap shows what you earned that week and your total so far this month.' },
+              { name: '💸 Getting paid', value: 'On the **1st of each month** leadership reviews everyone\'s pay. You\'ll get a DM with your breakdown, then another when it\'s sent. The bot asks once for your **Roblox username** (skipped if you used `/linkroblox`). You must be in the **Kavià Café** Roblox group, and Roblox requires **14 days** in the group before a payout.' },
+          )
+          .setFooter({ text: '☕ Sessions & Shifts • Only you can see this' }) },
+    { key: 'loaquota', category: 'loa', emoji: '🏖️', label: 'LOA and the session minimum',
+      description: 'Being on LOA excuses you from the weekly minimum',
+      aliases: ['loa quota', 'exempt', 'excused'],
+      embed: () => new EmbedBuilder()
+          .setTitle('🏖️ LOA and the session minimum')
+          .setColor(COLOR)
+          .setDescription('If you\'re on an **approved LOA** for any part of a week, you\'re **exempt from that week\'s session minimum**.')
+          .addFields(
+              { name: 'In the weekly recap', value: 'You\'re listed under **🏖️ On LOA — exempt from the minimum** with your LOA dates, instead of under "didn\'t meet the minimum".' },
+              { name: 'What still counts', value: 'Sessions you host while on LOA still count (and still pay). A **no-show** still shows in the no-show list, so cancel ahead of time if you can\'t host.' },
+              { name: 'What doesn\'t count', value: 'A **pending** or **denied** LOA doesn\'t exempt you. Use `/loa` and wait for approval.' },
+          )
+          .setFooter({ text: '🌴 Leave of Absence • Only you can see this' }) },
+    { key: 'appmessages', category: 'tickets', emoji: '📨', label: 'Accept / decline messages',
+      description: 'Set what applicants see when accepted or declined',
+      aliases: ['app messages', 'decline message', 'accept message', 'application message'],
+      embed: () => new EmbedBuilder()
+          .setTitle('📨 Application accept / decline messages')
+          .setColor(COLOR)
+          .setDescription('Each application form can have its own **Accepted**, **Declined** and **Pending** message, with link buttons. They\'re posted in the applicant\'s **ticket** (or their DMs if they have no ticket).')
+          .addFields(
+              { name: 'Set them up', value: 'Run `/appbuilder messages form_search:<form>`. Press **➕ Add** (or **✏️ Edit**) for each message, and use **🔗 Links** to add server invites or other links one at a time. **👁️ Preview** shows exactly what applicants see.' },
+              { name: 'Just write normally', value: 'Type `@user` where their name goes, `Reason:` where the decline reason goes, `[group name]` for their group, and `user` / `rank` under "Regards," for your name and rank. The bot fills them in.' },
+              { name: 'Prefer writing in a channel?', value: 'Write the message like a normal Discord message (links included), then **right-click it → Apps → Use as App Message**.' },
+              { name: 'When reviewing', value: '**✅ Pass** and **❌ Decline** open with the saved message already filled in — edit it for that applicant if needed, then submit.' },
+          )
+          .setFooter({ text: '🎫 Tickets & Applications • Only you can see this' }) },
 ];
 const guidesIn = key => GUIDES.filter(g => g.category === key);
 

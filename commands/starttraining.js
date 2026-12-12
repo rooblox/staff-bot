@@ -60,7 +60,6 @@ const INTRO_TO_MENTORSHIP_SECTIONS = [
         title: '📕 Intro to Mentorship',
         content: `Congratulations on passing your application! Welcome to your mentorship, where you will learn the fundamentals to being an HR here at Kavià Café.\n\nIf you have a question at any time, feel free to click the help button. This will notify your department leadership and they will reach out to you to provide assistance.\n\nYou will have **1 week** to successfully complete the introductory mentorship.`
     },
-    AGE_VERIF_SECTION,
     {
         title: '🎫 Ticket Information',
         content: `As part of your responsibilities as a staff member, you will also assist with responding to support tickets. These tickets allow members to ask questions, report issues, or request assistance from the Kavià Café team.\n\nKavià Café currently uses the following ticket categories:\n> **General Support**\n> **Moderation Support**\n> **Public Relations Support**\n> **Human Resources Support**\n> **Development**\n> **SHR**\n\n• **General Support** tickets are visible to all High Ranks.\n• **Department-specific tickets** are only visible to staff members assigned to those respective departments.\n\n**Expectations When Responding to Tickets**\nBefore sending a message in a ticket, ensure the ticket has not already been claimed by another High Rank. If the ticket has not been claimed, you may claim it and introduce yourself before assisting the member.\n\n**Example Introduction Message**\n*"Hello! My name is (name), and I will be assisting you with this ticket. Please let me know your inquiry"*\n\nIf the individual does not reply after 48 hours, you may close the ticket.`
@@ -229,7 +228,6 @@ const SHR_TRAINING_SECTIONS = [
         title: '📢 Welcome to Intro to Mentorship',
         content: `Hello! Congratulations on joining the mentorship program at Kavià Café! This training will walk you through everything you need to know about handling tickets, your added responsibilities as a Senior High Rank and how to best work your way up.\n\nPlease read each section carefully and click **Done** when you are ready to move on.`
     },
-    AGE_VERIF_SECTION,
     {
         title: '📋 SHR Responsibilities',
         content: `Now that you are a Senior High Rank, your expectations are different from when you were a High Rank (if you were one). As you work your way through all 3 of our SHR ranks we expect you to uphold our standards and expectations.\n\n• **Professionalism** → Punctuation is not required, but you must use common sense and know the appropriate time and place for jokes.\n• **Department Leadership** → As an SHR you are eligible to lead a department, it is not a requirement but if you do we expect you to keep up with your tasks.\n• **Providing basic leadership and advice to HRs** → If you see an issue arise, try to help to the best of your abilities.\n• **Tickets** → You will be expected to deal with all SHR tickets, unless they need presidential intervention.`
