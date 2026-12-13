@@ -845,6 +845,7 @@ async function saveAppDMSession(userId, appSession) {
             isResubmit:    appSession.isResubmit || false,
             questions:     appSession.questions,
             state:         appSession.state,
+            roblox:        appSession.roblox || null,
             updatedAt:     new Date()
         }, { upsert: true, returnDocument: 'after' });
     } catch (err) {
@@ -854,6 +855,183 @@ async function saveAppDMSession(userId, appSession) {
 
 async function clearAppDMSession(userId) {
     try { await AppDMSession.findByIdAndDelete(userId); } catch {}
+}
+
+// ── Roblox group check for applications ──────────────────────────────────────
+// At the end of an application the bot confirms the applicant's Roblox account
+// (from a question that already asks for it, or by asking), checks whether they're
+// in the Kavià Café group, shows it to staff, and gives a Join Group button if not.
+const KAVIA_GROUP_URL = 'https://www.roblox.com/communities/13827902/Kavi-Cafe#!/about';
+
+// Alliance / partnership applicants represent other groups — no Kavià group check
+function appSkipsRobloxCheck(formName) { return /alliance|partner/i.test(formName || ''); }
+
+// Index of a text question that already asks for their Roblox username (-1 if none)
+function findRobloxQuestionIndex(questions) {
+    return (questions || []).findIndex(q => {
+        const t = typeof q === 'string' ? q : (q?.text || '');
+        if (/^\s*\[(SCALE|CHOICE)/i.test(t)) return false;
+        return /roblox|rblx/i.test(t) && /user\s*name|\bname\b|\buser\b|account|profile|\buser\s*id\b|\bid\b/i.test(t);
+    });
+}
+
+// Finds a Roblox account from a username, "@username", a sentence containing it, or a profile link.
+// Returns { id, username, displayName }, null if no such account, or { error: true } if Roblox didn't answer.
+async function lookupRobloxUser(input) {
+    const s = String(input || '').trim();
+    if (!s) return null;
+    try {
+        const byId = s.match(/roblox\.com\/users\/(\d+)/i);
+        if (byId) {
+            const r = await fetch(`https://users.roblox.com/v1/users/${byId[1]}`);
+            if (r.status === 404 || r.status === 400) return null;
+            if (!r.ok) return { error: true, username: s };
+            const u = await r.json();
+            return { id: String(u.id), username: u.name, displayName: u.displayName };
+        }
+        // Whole answer first, then each word that could be a username
+        const words = s.replace(/[@,.!?:;"'()]/g, ' ').split(/\s+/);
+        const COMMON = new Set(['my','user','username','usernames','name','roblox','rblx','is','its','the','account','profile','and','called','display','displayname','not','but','also','here','this','that','you','your']);
+        const whole = s.replace(/^@/, '');
+        const candidates = /^[A-Za-z0-9_]{3,20}$/.test(whole)
+            ? [whole]   // they just typed the username
+            : [...new Set(words.reverse())].filter(w => /^[A-Za-z0-9_]{3,20}$/.test(w) && !COMMON.has(w.toLowerCase())).slice(0, 10);
+        if (!candidates.length) return null;
+        const r = await fetch('https://users.roblox.com/v1/usernames/users', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ usernames: candidates, excludeBannedUsers: false })
+        });
+        if (!r.ok) return { error: true, username: candidates[0] };
+        const found = (await r.json())?.data || [];
+        for (const c of candidates) {
+            const u = found.find(x => String(x.requestedUsername).toLowerCase() === c.toLowerCase());
+            if (u) return { id: String(u.id), username: u.name, displayName: u.displayName };
+        }
+        return null;
+    } catch { return { error: true, username: s.slice(0, 20) }; }
+}
+
+// { inGroup: true, rank } / { inGroup: false } / null if Roblox didn't answer
+async function checkKaviaGroup(robloxId) {
+    try {
+        const r = await fetch(`https://groups.roblox.com/v1/users/${robloxId}/groups/roles`);
+        if (!r.ok) return null;
+        const g = ((await r.json())?.data || []).find(x => String(x.group?.id) === String(ROBLOX_GROUP_ID));
+        return g ? { inGroup: true, rank: g.role?.name || 'Member' } : { inGroup: false };
+    } catch { return null; }
+}
+
+// Lookup + group check. null = no such account.
+async function robloxCheck(input) {
+    const u = await lookupRobloxUser(input);
+    if (!u) return null;
+    if (u.error) return { username: u.username, inGroup: null, checkFailed: true };
+    const g = await checkKaviaGroup(u.id);
+    return { id: u.id, username: u.username, displayName: u.displayName, inGroup: g ? g.inGroup : null, rank: g?.rank || null, checkFailed: !g };
+}
+
+// What staff see on the application
+function robloxStaffLine(rbx) {
+    const who = rbx.id ? `[${rbx.username}](https://www.roblox.com/users/${rbx.id}/profile)` : `**${rbx.username}**`;
+    if (rbx.inGroup === true)  return `${who}\n✅ In the group — **${rbx.rank}**`;
+    if (rbx.inGroup === false) return `${who}\n❌ Not in the Kavià Café group`;
+    return `${who}\n⚠️ Couldn't check the group (Roblox didn't respond)`;
+}
+
+// What the applicant sees on their review
+function robloxApplicantLine(rbx) {
+    if (rbx.inGroup === true)  return `**${rbx.username}** — ✅ you're in the Kavià Café group (${rbx.rank})`;
+    if (rbx.inGroup === false) return `**${rbx.username}** — ⚠️ you're **not in the Kavià Café group** yet. Please join with the button below before submitting.`;
+    return `**${rbx.username}**`;
+}
+
+function joinGroupButton() {
+    return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Join Kavià Café Group').setEmoji('👥').setURL(KAVIA_GROUP_URL);
+}
+
+async function askAppRoblox(userId, appSession, send, notFoundName = null) {
+    const link = await RobloxLink.findOne({ discordId: userId }).catch(() => null);
+    const embed = new EmbedBuilder()
+        .setTitle(`🎮 Last step — ${appSession.formName}`)
+        .setColor(appSession.isResubmit ? 0xe67e22 : 0x5865f2)
+        .setDescription(
+            (notFoundName ? `⚠️ I couldn't find a Roblox account called **${String(notFoundName).slice(0, 40)}**.\n\n` : '') +
+            'What is your **Roblox username**? *(your username, not your display name)*\n\nWe use it to check you\'re in the **Kavià Café** Roblox group.' +
+            (link ? `\n\nIf it's **${link.robloxUsername}**, just press the button.` : ''))
+        .setFooter({ text: 'Type your Roblox username below. Type "cancel" to cancel.' });
+    const components = link ? [new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`app_dmrbxuse_${userId}`).setLabel(`That's me: ${link.robloxUsername}`.slice(0, 80)).setEmoji('✅').setStyle(ButtonStyle.Success)
+    )] : [];
+    await send({ embeds: [embed], components });
+}
+
+// Called once every question is answered. Returns true if we asked for their Roblox
+// username (the review is shown after they answer), false to go straight to review.
+async function appRobloxStep(userId, appSession, send) {
+    if (appSession.roblox || appSkipsRobloxCheck(appSession.formName)) return false;
+    const qi = findRobloxQuestionIndex(appSession.questions);
+    if (qi !== -1 && appSession.answers[qi]) {
+        const r = await robloxCheck(appSession.answers[qi]);
+        if (r) { appSession.roblox = { ...r, source: 'question' }; return false; }
+    }
+    const { pendingDMs } = require('./commands/application');
+    appSession.state = 'roblox';
+    pendingDMs.set(userId, appSession);
+    await saveAppDMSession(userId, appSession);
+    await askAppRoblox(userId, appSession, send, qi !== -1 ? appSession.answers[qi] : null);
+    return true;
+}
+
+// The "Review Your Answers" message (fields, split across embeds if long)
+async function sendAppReview(userId, appSession, send) {
+    const { parseQuestion } = require('./commands/application');
+    const rbx = appSession.roblox;
+    const buttons = [
+        new ButtonBuilder().setCustomId(`app_dmsubmit_${userId}`).setLabel('✅ Submit Application').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`app_dmrestart_${userId}`).setLabel('🔄 Start Over').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`app_dmnvm_${userId}`).setLabel('✖️ Never Mind').setStyle(ButtonStyle.Danger)
+    ];
+    if (rbx && rbx.inGroup === false) buttons.push(joinGroupButton());
+    const reviewRow = new ActionRowBuilder().addComponents(...buttons);
+
+    const truncA = (v, max = 1024) => v && v.length > max ? v.slice(0, max - 3) + '...' : (v || '*(no answer)*');
+    const reviewFields = appSession.questions.map((q, i) => {
+        const { display } = parseQuestion(q);
+        return { name: `Q${i + 1}: ${display.length > 80 ? display.slice(0, 77) + '...' : display}`, value: truncA(appSession.answers[i]) };
+    });
+    if (rbx) reviewFields.unshift({ name: '🎮 Roblox Account', value: robloxApplicantLine(rbx).slice(0, 1024) });
+
+    const reviewEmbeds = [];
+    const REVIEW_LIMIT = 5500;
+    let rFields = [], rSize = 0;
+    for (const f of reviewFields) {
+        const fs = f.name.length + f.value.length;
+        if (rSize + fs > REVIEW_LIMIT || rFields.length >= 25) {
+            reviewEmbeds.push(new EmbedBuilder()
+                .setTitle(reviewEmbeds.length === 0 ? `📋 Review Your Answers — ${appSession.formName}` : `📋 ...continued`)
+                .setColor(0xf1c40f).addFields(...rFields));
+            rFields = [f]; rSize = fs;
+        } else { rFields.push(f); rSize += fs; }
+    }
+    if (rFields.length > 0) {
+        reviewEmbeds.push(new EmbedBuilder()
+            .setTitle(reviewEmbeds.length === 0 ? `📋 Review Your Answers — ${appSession.formName}` : `📋 ...continued`)
+            .setColor(0xf1c40f).addFields(...rFields)
+            .setFooter({ text: 'Submit when you\'re happy, Start Over to redo, or Never Mind to cancel.' }));
+    }
+    for (let ri = 0; ri < reviewEmbeds.length; ri++) {
+        await send({ embeds: [reviewEmbeds[ri]], components: ri === reviewEmbeds.length - 1 ? [reviewRow] : [] });
+    }
+}
+
+// They gave a valid Roblox account — move on to the review
+async function finishAppRobloxStep(userId, appSession, rbx, send) {
+    const { pendingDMs } = require('./commands/application');
+    appSession.roblox = rbx;
+    appSession.state = 'review';
+    pendingDMs.set(userId, appSession);
+    await saveAppDMSession(userId, appSession);
+    await sendAppReview(userId, appSession, send);
 }
 
 async function restoreAppDMSessions() {
@@ -869,7 +1047,8 @@ async function restoreAppDMSessions() {
                 questionIndex: rec.questionIndex || 0,
                 isResubmit:    rec.isResubmit || false,
                 questions:     rec.questions || [],
-                state:         rec.state || 'intro'
+                state:         rec.state || 'intro',
+                roblox:        rec.roblox || null
             });
             // Notify the applicant the bot restarted
             try {
@@ -903,6 +1082,8 @@ async function restoreAppDMSessions() {
                     await user.send({ content: `🔄 **The bot restarted.** Your application for **${rec.formName}** was reset — please click the Apply button in the channel to start again. Sorry for the inconvenience!` }).catch(() => {});
                     pendingDMs.delete(rec._id);
                     await clearAppDMSession(rec._id);
+                } else if (user && rec.state === 'roblox') {
+                    await askAppRoblox(rec._id, pendingDMs.get(rec._id), p => user.send({ content: '🔄 **The bot restarted — picking up where you left off!**', ...p })).catch(() => {});
                 } else if (user && rec.state === 'review') {
                     await user.send({ content: `🔄 **The bot restarted mid-review.** Please re-answer the last question — your previous answers were saved up to that point.` }).catch(() => {});
                 }
@@ -3757,28 +3938,12 @@ if (interaction.customId.startsWith('dmreply_')) {
                     .setFooter({ text: nextQ.type === 'text' ? 'Type your answer below. Type "cancel" to cancel.' : 'Click a button to answer. Type "cancel" to cancel.' });
                 await interaction.followUp({ embeds: [embed], components });
             } else {
-                // All questions answered — show review/confirm prompt
+                // All questions answered — confirm their Roblox account (if needed), then show review
+                if (await appRobloxStep(interaction.user.id, appSession, p => interaction.followUp(p))) return;
                 appSession.state = 'review';
                 pendingDMs.set(interaction.user.id, appSession);
                 await saveAppDMSession(interaction.user.id, appSession);
-
-                const reviewLines = appSession.questions.map((q, i) => {
-                    const { display } = parseQuestion(q);
-                    return `**Q${i + 1}:** ${display.slice(0, 80)}\n> ${appSession.answers[i] || '*(no answer)*'}`;
-                });
-                const reviewEmbed = new EmbedBuilder()
-                    .setTitle(`📋 Review Your Answers — ${appSession.formName}`)
-                    .setColor(0xf1c40f)
-                    .setDescription(reviewLines.join('\n\n'))
-                    .setFooter({ text: 'Submit when you\'re happy, Start Over to redo, or Never Mind to cancel.' });
-
-                const reviewRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder().setCustomId(`app_dmsubmit_${interaction.user.id}`).setLabel('✅ Submit Application').setStyle(ButtonStyle.Success),
-                    new ButtonBuilder().setCustomId(`app_dmrestart_${interaction.user.id}`).setLabel('🔄 Start Over').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`app_dmnvm_${interaction.user.id}`).setLabel('✖️ Never Mind').setStyle(ButtonStyle.Danger)
-                );
-
-                await interaction.followUp({ embeds: [reviewEmbed], components: [reviewRow] });
+                await sendAppReview(interaction.user.id, appSession, p => interaction.followUp(p));
             }
             return;
         }
@@ -3897,6 +4062,19 @@ if (interaction.customId.startsWith('dmreply_')) {
             return;
         }
 
+        // ===== APPLICATION DM — "That's me" (use their /linkroblox account) =====
+        if (interaction.customId.startsWith('app_dmrbxuse_')) {
+            const { pendingDMs } = require('./commands/application');
+            const appSession = pendingDMs.get(interaction.user.id);
+            if (!appSession || appSession.state !== 'roblox') return interaction.reply({ content: '❌ This button has expired.', flags: 64 });
+            await interaction.update({ components: [] });
+            const link = await RobloxLink.findOne({ discordId: interaction.user.id }).catch(() => null);
+            const rbx = link ? await robloxCheck(`roblox.com/users/${link.robloxUserId}`) : null;
+            if (!rbx) { await interaction.followUp({ content: '❌ I couldn\'t load that account. Please type your Roblox username instead.' }); return; }
+            await finishAppRobloxStep(interaction.user.id, appSession, { ...rbx, source: 'linked' }, p => interaction.followUp(p));
+            return;
+        }
+
         // ===== APPLICATION DM — Never Mind (intro stage or review stage) =====
         if (interaction.customId.startsWith('app_dmnvm_')) {
             const { pendingDMs } = require('./commands/application');
@@ -3924,8 +4102,16 @@ if (interaction.customId.startsWith('dmreply_')) {
                 const form = await AppForm.findById(appSession.formId);
                 if (!form) { await interaction.followUp('❌ The application form no longer exists.'); return; }
 
+                // Re-check the group in case they joined after the review
+                let rbx = appSession.roblox || null;
+                if (rbx?.id && rbx.inGroup !== true) {
+                    const g = await checkKaviaGroup(rbx.id);
+                    if (g) rbx = { ...rbx, inGroup: g.inGroup, rank: g.rank || null, checkFailed: false };
+                }
+
                 // ── STEP 1: Save to DB immediately ──────────────────────────────
                 submission = await AppSubmission.create({
+                    roblox: rbx,
                     formId: appSession.formId,
                     formName: appSession.formName,
                     userId: interaction.user.id,
@@ -3937,10 +4123,13 @@ if (interaction.customId.startsWith('dmreply_')) {
                 });
 
                 // ── STEP 2: Confirm to the applicant right away ──────────────────
+                const notInGroup = rbx && rbx.inGroup === false;
                 await interaction.followUp({ embeds: [new EmbedBuilder()
                     .setTitle('✅ Application Submitted!')
-                    .setDescription(`Your application for **${form.name}** has been submitted. You'll be notified when it's been reviewed.`)
-                    .setColor(0x57f287).setTimestamp()] });
+                    .setDescription(`Your application for **${form.name}** has been submitted. You'll be notified when it's been reviewed.` +
+                        (notInGroup ? `\n\n⚠️ **You're not in the Kavià Café Roblox group yet.** Please join it with the button below — you need to be in the group to be accepted.` : ''))
+                    .setColor(0x57f287).setTimestamp()],
+                    components: notInGroup ? [new ActionRowBuilder().addComponents(joinGroupButton())] : [] });
 
                 // ── STEP 2b: Post the Pending message in their ticket (if they have one) ──
                 try {
@@ -3985,6 +4174,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             { name: '👤 Applicant', value: `<@${interaction.user.id}> (${interaction.user.tag})`, inline: true },
                             { name: '🆔 User ID', value: interaction.user.id, inline: true },
                             { name: '📅 Submitted', value: `<t:${Math.floor(Date.now() / 1000)}:f>`, inline: true },
+                            ...(rbx ? [{ name: '🎮 Roblox', value: robloxStaffLine(rbx), inline: false }] : []),
                             ...(existingPRTicket ? [{ name: '📂 Open PR Ticket', value: `<#${existingPRTicket.channelId}> (Case #${existingPRTicket.caseId})`, inline: false }] : [])
                         ];
 
@@ -4096,6 +4286,7 @@ if (interaction.customId.startsWith('dmreply_')) {
             appSession.answers = [];
             appSession.questionIndex = 0;
             appSession.state = 'active';
+            appSession.roblox = null;
             pendingDMs.set(interaction.user.id, appSession);
             await saveAppDMSession(interaction.user.id, appSession);
 
@@ -5328,8 +5519,15 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                     vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, groupName: appResult.getGroupName(form, sub.answers), ...appResult.staffVars(interaction) },
                 });
 
+                // Accepted but still not in the Roblox group? Let staff know
+                let groupWarn = '';
+                if (accepting && sub.roblox?.id) {
+                    const g = await checkKaviaGroup(sub.roblox.id);
+                    if (g && !g.inGroup) groupWarn = `\n⚠️ Heads up: **${sub.roblox.username}** still isn't in the Kavià Café Roblox group. Remind them to join: ${KAVIA_GROUP_URL}`;
+                }
+
                 await interaction.editReply({ content:
-                    `${accepting ? '✅ Application passed.' : '✅ Application declined (they can resubmit once).'} ${appResult.describeDelivery(result)}` +
+                    `${accepting ? '✅ Application passed.' : '✅ Application declined (they can resubmit once).'} ${appResult.describeDelivery(result)}` + groupWarn +
                     (errors.length ? `\n⚠️ Some links were skipped:\n${errors.join('\n')}` : '') });
             } catch (err) {
                 console.error('Error reviewing application:', err);
@@ -5479,6 +5677,17 @@ client.on('messageCreate', async message => {
                 return;
             }
 
+            // Last step: their Roblox username
+            if (appSession.state === 'roblox') {
+                const rbx = await robloxCheck(message.content);
+                if (!rbx) {
+                    await message.reply({ content: `❌ I couldn't find a Roblox account called **${message.content.slice(0, 40)}**. Check the spelling and type your exact Roblox **username** (not your display name).`, allowedMentions: { repliedUser: false } });
+                    return;
+                }
+                await finishAppRobloxStep(message.author.id, appSession, { ...rbx, source: 'asked' }, p => message.reply(p));
+                return;
+            }
+
             // Ignore typed messages when the session is waiting for a button click
             if (appSession.state === 'intro' || appSession.state === 'review') {
                 await message.reply({ content: '👆 Please use the buttons above to continue.', allowedMentions: { repliedUser: false } });
@@ -5534,58 +5743,12 @@ client.on('messageCreate', async message => {
                     .setFooter({ text: nextQ.type === 'text' ? 'Type your answer below. Type "cancel" to cancel.' : 'Click a button to answer. Type "cancel" to cancel.' });
                 await message.reply({ embeds: [embed], components });
             } else {
-                // All answered — show review/confirm prompt
+                // All answered — confirm their Roblox account (if needed), then show review
+                if (await appRobloxStep(message.author.id, appSession, p => message.reply(p))) return;
                 appSession.state = 'review';
                 pendingDMs.set(message.author.id, appSession);
                 await saveAppDMSession(message.author.id, appSession);
-
-                const reviewRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder().setCustomId(`app_dmsubmit_${message.author.id}`).setLabel('✅ Submit Application').setStyle(ButtonStyle.Success),
-                    new ButtonBuilder().setCustomId(`app_dmrestart_${message.author.id}`).setLabel('🔄 Start Over').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`app_dmnvm_${message.author.id}`).setLabel('✖️ Never Mind').setStyle(ButtonStyle.Danger)
-                );
-
-                // Build review as embed fields instead of description to avoid the 4096-char limit.
-                // Truncate each answer to 1024 chars (Discord field value limit).
-                const truncA = (v, max = 1024) => v && v.length > max ? v.slice(0, max - 3) + '...' : (v || '*(no answer)*');
-                const reviewFields = appSession.questions.map((q, i) => {
-                    const { display } = parseQuestion(q);
-                    return {
-                        name: `Q${i + 1}: ${display.length > 80 ? display.slice(0, 77) + '...' : display}`,
-                        value: truncA(appSession.answers[i])
-                    };
-                });
-
-                // Split across multiple embeds if too many fields (max 25 per embed, ~6000 chars)
-                const reviewEmbeds = [];
-                const REVIEW_LIMIT = 5500;
-                let rFields = [];
-                let rSize = 0;
-                for (const f of reviewFields) {
-                    const fs = f.name.length + f.value.length;
-                    if (rSize + fs > REVIEW_LIMIT || rFields.length >= 25) {
-                        reviewEmbeds.push(new EmbedBuilder()
-                            .setTitle(reviewEmbeds.length === 0 ? `📋 Review Your Answers — ${appSession.formName}` : `📋 ...continued`)
-                            .setColor(0xf1c40f)
-                            .addFields(...rFields)
-                        );
-                        rFields = [f]; rSize = fs;
-                    } else { rFields.push(f); rSize += fs; }
-                }
-                if (rFields.length > 0) {
-                    reviewEmbeds.push(new EmbedBuilder()
-                        .setTitle(reviewEmbeds.length === 0 ? `📋 Review Your Answers — ${appSession.formName}` : `📋 ...continued`)
-                        .setColor(0xf1c40f)
-                        .addFields(...rFields)
-                        .setFooter({ text: 'Submit when you\'re happy, Start Over to redo, or Never Mind to cancel.' })
-                    );
-                }
-
-                // Send all review embeds; buttons only on the last one
-                for (let ri = 0; ri < reviewEmbeds.length; ri++) {
-                    const isLast = ri === reviewEmbeds.length - 1;
-                    await message.reply({ embeds: [reviewEmbeds[ri]], components: isLast ? [reviewRow] : [] });
-                }
+                await sendAppReview(message.author.id, appSession, p => message.reply(p));
             }
             return;
         }

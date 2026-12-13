@@ -268,7 +268,8 @@ const appSubmissionSchema = new mongoose.Schema({
     passedAt: Date,
     logMessageId: String,
     logChannelId: String,
-    submittedAt: Date
+    submittedAt: Date,
+    roblox: mongoose.Schema.Types.Mixed   // { id, username, inGroup, rank, source } — group check at submit
 }, { versionKey: false });
 
 // Watches for a ticket opened by an applicant who was sent to ticket flow
@@ -407,7 +408,8 @@ const appDMSessionSchema = new mongoose.Schema({
     questionIndex: { type: Number, default: 0 },
     isResubmit:    { type: Boolean, default: false },
     questions:     [String],
-    state:         { type: String, default: 'intro' },  // 'intro' | 'active' | 'review'
+    state:         { type: String, default: 'intro' },  // 'intro' | 'active' | 'roblox' | 'review'
+    roblox:        mongoose.Schema.Types.Mixed,          // their confirmed Roblox account + group check
     updatedAt:     { type: Date, default: Date.now }
 }, { versionKey: false });
 const AppDMSession = mongoose.model('AppDMSession', appDMSessionSchema);
