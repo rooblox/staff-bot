@@ -235,6 +235,8 @@ async function sendStep(interaction, session, isDeferred = false) {
 
     const payload = { embeds: [embed], components };
     if (isDeferred) return interaction.editReply(payload);
+    // Already answered (e.g. "✅ Roles saved") — send the next step as a follow-up instead
+    if (interaction.replied || interaction.deferred) return interaction.followUp({ ...payload, flags: 64 });
     if (interaction.isModalSubmit?.() || interaction.isChatInputCommand?.()) return interaction.reply({ ...payload, flags: 64 });
     if (interaction.isButton?.()) return interaction.update(payload);
     return interaction.reply({ ...payload, flags: 64 });

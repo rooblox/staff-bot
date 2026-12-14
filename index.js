@@ -1253,7 +1253,7 @@ async function getRobloxGroupCount() {
         const res = await fetch(`https://groups.roblox.com/v1/groups/${ROBLOX_GROUP_ID}`);
         const data = await res.json();
         return data.memberCount || null;
-    } catch (err) { console.error('Error fetching Roblox group count:', err); return null; }
+    } catch (err) { console.warn(`[roblox] Couldn't reach Roblox for the group count (${err.cause?.code || err.message}) — will try again next check`); return null; }
 }
 
 async function checkRobloxGroupCount(client) {
