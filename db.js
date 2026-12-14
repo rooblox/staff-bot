@@ -269,8 +269,17 @@ const appSubmissionSchema = new mongoose.Schema({
     logMessageId: String,
     logChannelId: String,
     submittedAt: Date,
-    roblox: mongoose.Schema.Types.Mixed   // { id, username, inGroup, rank, source } — group check at submit
+    roblox: mongoose.Schema.Types.Mixed,  // { id, username, inGroup, rank, source } — group check at submit
+    number: Number,                       // #N for this form (shown on the log post + queue)
+    logMessageIds: [String]               // every message of the log post (long apps span several)
 }, { versionKey: false });
+
+// The live "still waiting" list at the bottom of each application log channel
+const appQueueBoardSchema = new mongoose.Schema({
+    channelId: { type: String, unique: true },
+    messageId: String
+}, { versionKey: false });
+const AppQueueBoard = mongoose.models.AppQueueBoard || mongoose.model('AppQueueBoard', appQueueBoardSchema);
 
 // Watches for a ticket opened by an applicant who was sent to ticket flow
 const appTicketWatchSchema = new mongoose.Schema({
@@ -535,4 +544,4 @@ const payConfigSchema = new mongoose.Schema({
 });
 const PayConfig = mongoose.models.PayConfig || mongoose.model('PayConfig', payConfigSchema);
 
-module.exports = { connectDB, StaffRecord, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, AppForm, AppSubmission, AppStatusBoard, AppTicketWatch, Giveaway, DeptConfigCache, Resignation, SchedulePost, RobloxLink, SessionReminder, TrainingProgress, AppDMSession, VerifyConfig, VerifyRequest, VerifySetupPing, PaySession, StaffRobloxUsername, PayFollowUp, PayConfig };
+module.exports = { connectDB, StaffRecord, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, AppForm, AppSubmission, AppStatusBoard, AppTicketWatch, Giveaway, DeptConfigCache, Resignation, SchedulePost, RobloxLink, SessionReminder, TrainingProgress, AppDMSession, VerifyConfig, VerifyRequest, VerifySetupPing, PaySession, StaffRobloxUsername, PayFollowUp, PayConfig, AppQueueBoard };

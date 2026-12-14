@@ -1024,6 +1024,116 @@ async function sendAppReview(userId, appSession, send) {
     }
 }
 
+// ── Application queue — one live "who's still waiting" list per log channel ──────
+// Sits at the bottom of the log channel (re-posted when a new app arrives, edited when
+// one is passed/declined), oldest first, so nobody gets skipped when 15+ apps come in.
+const _appQueueLocks = new Map();
+function fmtWaiting(ms) {
+    const h = Math.floor(ms / 3600000);
+    if (h < 1) return `${Math.max(1, Math.floor(ms / 60000))}m`;
+    if (h < 48) return `${h}h`;
+    return `${Math.floor(h / 24)}d`;
+}
+async function refreshAppQueue(client, channelId, { moveToBottom = false } = {}) {
+    if (!channelId) return;
+    const prev = _appQueueLocks.get(channelId) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => _refreshAppQueue(client, channelId, moveToBottom));
+    _appQueueLocks.set(channelId, run);
+    return run.catch(err => console.error('[app queue] refresh failed:', err.message));
+}
+async function _refreshAppQueue(client, channelId, moveToBottom) {
+    const { AppSubmission, AppQueueBoard } = require('./db');
+    const ch = await client.channels.fetch(channelId).catch(() => null);
+    if (!ch?.isTextBased()) return;
+    const pending = await AppSubmission.find({ logChannelId: channelId, status: 'pending' }).sort({ submittedAt: 1 });
+    const board = await AppQueueBoard.findOne({ channelId });
+
+    const now = Date.now();
+    const byForm = new Map();
+    for (const s of pending) {
+        if (!byForm.has(s.formName)) byForm.set(s.formName, []);
+        byForm.get(s.formName).push(s);
+    }
+    const embed = new EmbedBuilder()
+        .setTitle('📋 Application Queue')
+        .setColor(pending.length ? 0xf1c40f : 0x57f287)
+        .setFooter({ text: 'Oldest first · updates by itself when apps are passed or declined' })
+        .setTimestamp();
+    if (!pending.length) {
+        embed.setDescription('🎉 **All caught up!** No applications are waiting for a decision.');
+    } else {
+        const old = pending.filter(s => now - new Date(s.submittedAt).getTime() > 24 * 3600000).length;
+        embed.setDescription(`**${pending.length}** application${pending.length === 1 ? '' : 's'} waiting for a decision` +
+            (old ? ` · ⚠️ **${old}** waiting over a day` : '') +
+            '\nClick a button below (or **Open**) to jump to that application, then **Pass** or **Decline**.');
+        for (const [formName, subs] of [...byForm.entries()].slice(0, 25)) {
+            const lines = [];
+            let used = 0, shown = 0;
+            for (const s of subs) {
+                const waited = now - new Date(s.submittedAt).getTime();
+                const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
+                const link = mid ? ` · [Open](https://discord.com/channels/${ch.guildId}/${channelId}/${mid})` : '';
+                const line = `${waited > 24 * 3600000 ? '⚠️' : '🟡'} ${s.number ? `\`#${s.number}\` ` : ''}<@${s.userId}> · ${fmtWaiting(waited)}${link}`;
+                if (used + line.length + 30 > 1024) break;
+                lines.push(line); used += line.length + 1; shown++;
+            }
+            if (shown < subs.length) lines.push(`…and **${subs.length - shown}** more`);
+            embed.addFields({ name: `${formName} — ${subs.length} waiting`.slice(0, 256), value: lines.join('\n') });
+        }
+    }
+
+    // One button per waiting app (oldest first, Discord allows 25)
+    const components = [];
+    const btns = pending.slice(0, 25).map(s => {
+        const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
+        if (!mid) return null;
+        const waited = now - new Date(s.submittedAt).getTime();
+        const who = String(s.userTag || 'applicant').replace(/#0$/, '');
+        const label = `${s.number ? `#${s.number} ` : ''}${s.formName} · ${who}`;
+        return new ButtonBuilder().setStyle(ButtonStyle.Link)
+            .setURL(`https://discord.com/channels/${ch.guildId}/${channelId}/${mid}`)
+            .setLabel(label.length > 80 ? label.slice(0, 77) + '...' : label)
+            .setEmoji(waited > 24 * 3600000 ? '⚠️' : '🟡');
+    }).filter(Boolean);
+    for (let i = 0; i < btns.length; i += 5) components.push(new ActionRowBuilder().addComponents(...btns.slice(i, i + 5)));
+    if (pending.length > 25) embed.setFooter({ text: `Buttons show the 25 oldest — ${pending.length - 25} more listed above · oldest first` });
+
+    let msg = board?.messageId ? await ch.messages.fetch(board.messageId).catch(() => null) : null;
+    if (msg && moveToBottom) {
+        const last = (await ch.messages.fetch({ limit: 1 }).catch(() => null))?.first();
+        if (last?.id !== msg.id) { await msg.delete().catch(() => {}); msg = null; }
+    }
+    if (msg) {
+        await msg.edit({ embeds: [embed], components }).catch(() => {});
+    } else {
+        msg = await ch.send({ embeds: [embed], components });
+        await AppQueueBoard.findOneAndUpdate({ channelId }, { channelId, messageId: msg.id }, { upsert: true });
+    }
+}
+
+// Re-colour every part of an application's log post and show who handled it
+async function markAppDecided(client, sub, { status, byTag, reason = null }) {
+    const look = {
+        passed:      { color: 0x57f287, tag: '✅ PASSED',          footer: `✅ Passed by ${byTag}` },
+        declined:    { color: 0xe74c3c, tag: '❌ DECLINED',        footer: `❌ Declined by ${byTag}${reason ? ` · Reason: ${reason.slice(0, 80)}${reason.length > 80 ? '...' : ''}` : ''}` },
+        ticket_sent: { color: 0x3498db, tag: '🎫 SENT TO TICKET',  footer: `🎫 Sent to ticket by ${byTag}` },
+    }[status];
+    if (!look || !sub.logChannelId) return;
+    const ch = await client.channels.fetch(sub.logChannelId).catch(() => null);
+    if (!ch) return;
+    const ids = sub.logMessageIds?.length ? sub.logMessageIds : [sub.logMessageId].filter(Boolean);
+    for (let i = 0; i < ids.length; i++) {
+        const m = await ch.messages.fetch(ids[i]).catch(() => null);
+        if (!m?.embeds?.[0]) continue;
+        const e = EmbedBuilder.from(m.embeds[0]).setColor(look.color);
+        const title = m.embeds[0].title || '';
+        if (i === 0) e.setTitle(`${look.tag} · ${title.replace(/^📋\s*/, '')}`.slice(0, 256));
+        if (i === ids.length - 1) e.setFooter({ text: look.footer });
+        await m.edit({ content: m.content || null, embeds: [e], components: i === ids.length - 1 ? [] : m.components }).catch(() => {});
+    }
+    refreshAppQueue(client, sub.logChannelId);
+}
+
 // They gave a valid Roblox account — move on to the review
 async function finishAppRobloxStep(userId, appSession, rbx, send) {
     const { pendingDMs } = require('./commands/application');
@@ -4126,7 +4236,9 @@ if (interaction.customId.startsWith('dmreply_')) {
                 }
 
                 // ── STEP 1: Save to DB immediately ──────────────────────────────
+                const appNumber = (await AppSubmission.countDocuments({ formId: appSession.formId }).catch(() => 0)) + 1;
                 submission = await AppSubmission.create({
+                    number: appNumber,
                     roblox: rbx,
                     formId: appSession.formId,
                     formName: appSession.formName,
@@ -4205,7 +4317,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             if (currentCharCount + fieldSize > EMBED_LIMIT || currentFields.length >= 25) {
                                 // Push current embed, start a new one
                                 embeds.push(new EmbedBuilder()
-                                    .setTitle(embeds.length === 0 ? `📋 New Application${appSession.isResubmit ? ' (Resubmission ⚠️)' : ''} — ${form.name}` : `📋 ...continued — ${form.name}`)
+                                    .setTitle(embeds.length === 0 ? `📋 #${appNumber} · ${form.name}${appSession.isResubmit ? ' (Resubmission ⚠️)' : ''}` : `📋 #${appNumber} · continued`)
                                     .setColor(appSession.isResubmit ? 0xe67e22 : 0x5865f2)
                                     .setThumbnail(embeds.length === 0 ? interaction.user.displayAvatarURL({ dynamic: true }) : null)
                                     .addFields(...currentFields)
@@ -4221,7 +4333,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                         // Push remaining fields
                         if (currentFields.length > 0) {
                             embeds.push(new EmbedBuilder()
-                                .setTitle(embeds.length === 0 ? `📋 New Application${appSession.isResubmit ? ' (Resubmission ⚠️)' : ''} — ${form.name}` : `📋 ...continued — ${form.name}`)
+                                .setTitle(embeds.length === 0 ? `📋 #${appNumber} · ${form.name}${appSession.isResubmit ? ' (Resubmission ⚠️)' : ''}` : `📋 #${appNumber} · continued`)
                                 .setColor(appSession.isResubmit ? 0xe67e22 : 0x5865f2)
                                 .setThumbnail(embeds.length === 0 ? interaction.user.displayAvatarURL({ dynamic: true }) : null)
                                 .addFields(...currentFields)
@@ -4239,44 +4351,23 @@ if (interaction.customId.startsWith('dmreply_')) {
                         ];
                         const logRow = new ActionRowBuilder().addComponents(logButtons);
 
-                        // Send all embeds; buttons on the last one
+                        // Send all embeds; ping on the first, buttons on the last
+                        const notifyRoleId = form.notifyRoleId || '1480839573390233702';
                         let logMsg;
+                        const logMessageIds = [];
                         for (let ei = 0; ei < embeds.length; ei++) {
                             const isLast = ei === embeds.length - 1;
-                            logMsg = await logChannel.send({ embeds: [embeds[ei]], components: isLast ? [logRow] : [] });
-                        }
-                        await AppSubmission.findByIdAndUpdate(submission._id, { logMessageId: logMsg.id, logChannelId: form.logChannelId });
-                        const notifyRoleId = form.notifyRoleId || '1480839573390233702';
-                        await logChannel.send({ content: `<@&${notifyRoleId}> — new application from <@${interaction.user.id}>` }).catch(() => {});
-
-                        // ── AI review — reply to the last log message ──────────────────
-                        try {
-                            const { buildReviewEmbeds, getAIReviewOverride } = require('./commands/appchecker');
-                            const reviewEmbeds = buildReviewEmbeds(
-                                form.questions.map(q => typeof q === 'string' ? q : (q.text || String(q))),
-                                appSession.answers,
-                                interaction.user.tag,
-                                String(submission._id)
-                            );
-                            // If a real AI key is set, try to append its response as an extra embed
-                            const aiOverride = await getAIReviewOverride(form.questions, appSession.answers).catch(() => null);
-                            if (aiOverride) {
-                                const { EmbedBuilder: EB } = require('discord.js');
-                                reviewEmbeds.push(new EB()
-                                    .setTitle('🧠 AI Feedback')
-                                    .setDescription(aiOverride.slice(0, 4096))
-                                    .setColor(0x9b59b6)
-                                    .setFooter({ text: 'AI-generated — use your own judgement' })
-                                );
-                            }
-                            // Reply to the log message so it's threaded under the application
-                            await logMsg.reply({ embeds: reviewEmbeds }).catch(async () => {
-                                // If reply fails, just send in channel
-                                await logChannel.send({ embeds: reviewEmbeds }).catch(() => {});
+                            logMsg = await logChannel.send({
+                                content: ei === 0 ? `<@&${notifyRoleId}> — new application from <@${interaction.user.id}>` : undefined,
+                                embeds: [embeds[ei]], components: isLast ? [logRow] : []
                             });
-                        } catch (reviewErr) {
-                            console.error('[appchecker] Failed to post AI review (non-fatal):', reviewErr.message);
+                            logMessageIds.push(logMsg.id);
                         }
+                        await AppSubmission.findByIdAndUpdate(submission._id, { logMessageId: logMsg.id, logMessageIds, logChannelId: form.logChannelId });
+
+                        // Keep the "still waiting" list at the bottom of the channel
+                        await refreshAppQueue(client, form.logChannelId, { moveToBottom: true });
+
                     }
                 } catch (logErr) {
                     // Log channel post failed — submission is already saved, so the applicant is fine.
@@ -4372,8 +4463,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             ]
                         }).catch(() => {});
                         await AppSubmission.findByIdAndUpdate(subId, { status: 'ticket_sent' }).catch(() => {});
-                        const embed = EmbedBuilder.from(interaction.message.embeds[0]).setColor(0x57f287).setFooter({ text: `🎫 Sent to ticket by ${interaction.user.tag}` });
-                        await interaction.message.edit({ embeds: [embed], components: [] }).catch(() => {});
+                        await markAppDecided(client, sub, { status: 'ticket_sent', byTag: interaction.user.tag });
                         return interaction.reply({ content: `✅ Posted directly in their existing PR ticket <#${existingTicket.channelId}>.`, flags: 64 });
                     }
                 }
@@ -4397,6 +4487,7 @@ if (interaction.customId.startsWith('dmreply_')) {
 
             // Update submission status to reflect ticket was requested
             await AppSubmission.findByIdAndUpdate(subId, { status: 'ticket_sent' }).catch(() => {});
+            await markAppDecided(client, sub, { status: 'ticket_sent', byTag: interaction.user.tag });
 
             // Save a 48-hour watch so we can detect if they open a ticket
             await AppTicketWatch.create({
@@ -5524,15 +5615,9 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                     ? { status: 'passed', passedBy: interaction.user.id, passedAt: new Date() }
                     : { status: 'declined', declineReason: reason, declinedBy: interaction.user.id, declinedAt: new Date() });
 
-                // Update the log message
-                if (interaction.message?.embeds?.[0]) {
-                    const embed = EmbedBuilder.from(interaction.message.embeds[0])
-                        .setColor(accepting ? 0x57f287 : 0xe74c3c)
-                        .setFooter({ text: accepting
-                            ? `✅ Passed by ${interaction.user.tag}`
-                            : `❌ Declined by ${interaction.user.tag} · Reason: ${reason.slice(0, 80)}${reason.length > 80 ? '...' : ''}` });
-                    await interaction.message.edit({ embeds: [embed], components: [] }).catch(() => {});
-                }
+                // Update the log post (every part of it) + the queue
+                if (!sub.logMessageIds?.length && interaction.message?.id) sub.logMessageId = interaction.message.id;
+                await markAppDecided(client, sub, { status: accepting ? 'passed' : 'declined', byTag: interaction.user.tag, reason });
 
                 // Post in their ticket (or DM if they don't have one)
                 const result = await appResult.deliverAppResult(client, {
@@ -6044,6 +6129,15 @@ client.once('clientReady', async () => {
     await checkAppAutoClose();
     // Redraw the application board on startup so button changes show without opening/closing a form
     try { await require('./commands/appbuilder').refreshStatusBoard(client); } catch (err) { console.error('[startup] board refresh failed:', err.message); }
+    // Keep the application queues' "waiting Xh" times fresh
+    const refreshAllAppQueues = async () => {
+        try {
+            const { AppQueueBoard } = require('./db');
+            for (const b of await AppQueueBoard.find({})) await refreshAppQueue(client, b.channelId);
+        } catch (err) { console.error('[app queue] periodic refresh failed:', err.message); }
+    };
+    refreshAllAppQueues();
+    setInterval(refreshAllAppQueues, 30 * 60 * 1000);
     setInterval(checkAppAutoClose, 60 * 1000);
 
     // Session schedule reminders (24h / 12h / 10min DM reminders for claimed slots)
