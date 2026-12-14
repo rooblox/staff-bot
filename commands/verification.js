@@ -405,7 +405,7 @@ async function doVerify(interaction, config, client, rankRoleId = null) {
 }
 
 // Send a pending verification request to the review channel for staff approval
-async function sendApprovalRequest(client, config, userId, userTag, guildId, answers, interaction, rankName = null, rankRoleId = null) {
+async function sendApprovalRequest(client, config, userId, userTag, guildId, answers, interaction, rankName = null, rankRoleId = null, robloxLine = null) {
     const { VerifyRequest } = db();
 
     const req = await VerifyRequest.create({
@@ -426,6 +426,7 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
 
     let desc = `**User:** <@${userId}> (${userTag})\n**Server:** ${config.guildName}`;
     if (rankName) desc += `\n**Selected Rank:** ${rankName}`;
+    if (robloxLine) desc += `\n**Roblox:** ${robloxLine}`;
 
     const embed = new EmbedBuilder()
         .setColor(0xf59e0b)
@@ -457,6 +458,115 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
     if (interaction) {
         await interaction.reply({ content: '📋 Your verification has been submitted! Staff will review it shortly.', flags: 64 }).catch(() => {});
     }
+}
+
+// ─────────────────────────────────────────────────────────────
+// RANK APPROVAL — picking a rank (e.g. Beta Tester) on a Verify-button or /verify
+// panel no longer gives roles instantly: staff approve it first.
+// ─────────────────────────────────────────────────────────────
+
+// Private #verify-requests channel next to the verify channel (made once, saved to the config)
+async function ensureReviewChannel(client, config) {
+    if (config.reviewChannelId) {
+        const ch = await client.channels.fetch(config.reviewChannelId).catch(() => null);
+        if (ch) return ch;
+    }
+    const guild = client.guilds.cache.get(config.guildId) || await client.guilds.fetch(config.guildId).catch(() => null);
+    if (!guild) return null;
+    const verifyCh = config.channelId ? await client.channels.fetch(config.channelId).catch(() => null) : null;
+    const overwrites = [
+        { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks] },
+    ];
+    for (const rid of [config.approvalRoleId, config.notifyRoleId]) {
+        if (rid && guild.roles.cache.has(rid) && !overwrites.some(o => o.id === rid)) overwrites.push({ id: rid, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] });
+    }
+    const ch = await guild.channels.create({
+        name: 'verify-requests',
+        type: ChannelType.GuildText,
+        parent: verifyCh?.parentId || undefined,
+        topic: 'Rank verification requests — approve or deny with the buttons.',
+        permissionOverwrites: overwrites,
+    }).catch(err => { console.error('[verify] could not create review channel:', err.message); return null; });
+    if (!ch) return null;
+    const { VerifyConfig } = db();
+    await VerifyConfig.updateOne({ guildId: config.guildId }, { reviewChannelId: ch.id });
+    config.reviewChannelId = ch.id;
+    console.log(`[verify] Created #verify-requests in ${guild.name}`);
+    return ch;
+}
+
+// ── Roblox account + Kavià Café group check ──
+const KAVIA_GROUP_ID = '13827902';
+const KAVIA_GROUP_URL = 'https://www.roblox.com/communities/13827902/Kavi-Cafe#!/about';
+
+// { id, username, inGroup: true/false/null, rank } — null if no such account
+async function robloxGroupCheck(input) {
+    const name = String(input || '').trim().replace(/^@/, '');
+    try {
+        let user;
+        const byId = name.match(/roblox\.com\/users\/(\d+)/i);
+        if (byId) {
+            const r = await fetch(`https://users.roblox.com/v1/users/${byId[1]}`);
+            if (!r.ok) return r.status === 404 || r.status === 400 ? null : { username: name, inGroup: null };
+            const u = await r.json(); user = { id: String(u.id), username: u.name };
+        } else {
+            if (!/^[A-Za-z0-9_]{3,20}$/.test(name)) return null;
+            const r = await fetch('https://users.roblox.com/v1/usernames/users', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ usernames: [name], excludeBannedUsers: false })
+            });
+            if (!r.ok) return { username: name, inGroup: null };
+            const u = (await r.json())?.data?.[0];
+            if (!u) return null;
+            user = { id: String(u.id), username: u.name };
+        }
+        const g = await fetch(`https://groups.roblox.com/v1/users/${user.id}/groups/roles`).then(r => r.ok ? r.json() : null).catch(() => null);
+        if (!g) return { ...user, inGroup: null };
+        const m = (g.data || []).find(x => String(x.group?.id) === KAVIA_GROUP_ID);
+        return { ...user, inGroup: !!m, rank: m?.role?.name || null };
+    } catch { return { username: name, inGroup: null }; }
+}
+
+function robloxStaffLine(rbx) {
+    if (!rbx) return null;
+    const who = rbx.id ? `[${rbx.username}](https://www.roblox.com/users/${rbx.id}/profile)` : `**${rbx.username}**`;
+    if (rbx.inGroup === true)  return `${who} — ✅ In the group (**${rbx.rank}**)`;
+    if (rbx.inGroup === false) return `${who} — ❌ Not in the Kavià Café group`;
+    return `${who} — ⚠️ Couldn't check the group (Roblox didn't respond)`;
+}
+
+function robloxUsernameModal(guildId) {
+    return new ModalBuilder().setCustomId(`verify_rbxmodal_${guildId}`).setTitle('Your Roblox Account').addComponents(
+        new ActionRowBuilder().addComponents(new TextInputBuilder()
+            .setCustomId('roblox_username').setLabel('Your Roblox username (not display name)')
+            .setStyle(TextInputStyle.Short).setMinLength(3).setMaxLength(60).setRequired(true))
+    );
+}
+
+// interaction must already be deferred (ephemeral)
+async function requestRankApproval(interaction, config, client, rankPick, rbx = null) {
+    const { VerifyRequest } = db();
+    const member = interaction.member;
+    if (config.roleIds.every(r => member.roles.cache.has(r)) && member.roles.cache.has(rankPick.rankRoleId)) {
+        return interaction.editReply({ content: `✅ You're already verified as **${rankPick.rankName}**!` });
+    }
+    const existing = await VerifyRequest.findOne({ guildId: config.guildId, userId: interaction.user.id, status: 'pending' });
+    if (existing) {
+        return interaction.editReply({ content: `⏳ You already have a verification waiting for staff${existing.rankName ? ` (**${existing.rankName}**)` : ''}. You'll get a DM once it's handled.` });
+    }
+    const reviewCh = await ensureReviewChannel(client, config);
+    if (!reviewCh) {
+        return interaction.editReply({ content: '❌ Verification requests can\'t be sent right now. Please contact a staff member.' });
+    }
+    await sendApprovalRequest(client, config, interaction.user.id, interaction.user.tag, config.guildId, [], null, rankPick.rankName, rankPick.rankRoleId, robloxStaffLine(rbx));
+    const notInGroup = rbx?.inGroup === false;
+    return interaction.editReply({
+        content: `📋 Your request to verify as **${rankPick.rankName}** has been sent to staff. You'll get a DM once it's approved.` +
+            (notInGroup ? `\n\n⚠️ **${rbx.username}** isn't in the Kavià Café Roblox group yet — join it so staff can approve you.` : ''),
+        components: notInGroup ? [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Join Kavià Café Group').setEmoji('👥').setURL(KAVIA_GROUP_URL))] : []
+    });
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -547,7 +657,7 @@ async function handleVerificationInteraction(interaction, client) {
         if (config.rankCategories?.length && !rankRoleId) {
             return interaction.reply({ content: '⚠️ Please select your rank from the dropdown in the verify channel before running `/verify`.', flags: 64 });
         }
-        if (rankRoleId) pendingRankPick.delete(userId);
+        if (rankRoleId) return interaction.showModal(robloxUsernameModal(interaction.guild.id));
         return doVerify(interaction, config, client, rankRoleId);
     }
 
@@ -848,12 +958,14 @@ async function handleVerificationInteraction(interaction, client) {
             rankRoleId: selectedRoleId
         });
 
-        return interaction.editReply({ content: `✅ Rank **${rankEntry.name}** selected! Now proceed with verification.` });
+        return interaction.editReply({ content: `✅ Rank **${rankEntry.name}** selected! Now continue to verify — staff will approve your rank.` });
     }
 
     // ── Instant verify (button method) ────────────────────────────────────────
     if (id.startsWith('verify_click_')) {
         const guildId = id.replace('verify_click_', '');
+        // Picked a rank → ask for their Roblox username first (modal must open before any DB call)
+        if (pendingRankPick.get(userId)?.guildId === guildId) return interaction.showModal(robloxUsernameModal(guildId));
         await interaction.deferReply({ flags: 64 });
         const config = await VerifyConfig.findOne({ guildId });
         if (!config || config.method !== 'button') return interaction.editReply({ content: '❌ Verification isn\'t configured correctly.' });
@@ -864,8 +976,22 @@ async function handleVerificationInteraction(interaction, client) {
         if (config.rankCategories?.length && !rankRoleId) {
             return interaction.editReply({ content: '⚠️ Please select your rank from the dropdown before clicking Verify.' });
         }
-        if (rankRoleId) pendingRankPick.delete(userId);
-        return doVerify(interaction, config, client, rankRoleId);
+        return doVerify(interaction, config, client, null);
+    }
+
+    // ── Roblox username (after picking a rank) → group check → staff approval ──
+    if (interaction.isModalSubmit?.() && id.startsWith('verify_rbxmodal_')) {
+        const guildId = id.replace('verify_rbxmodal_', '');
+        await interaction.deferReply({ flags: 64 });
+        const config = await VerifyConfig.findOne({ guildId });
+        if (!config) return interaction.editReply({ content: '❌ Verification isn\'t configured correctly.' });
+        const rankPick = pendingRankPick.get(userId);
+        if (!rankPick || rankPick.guildId !== guildId) return interaction.editReply({ content: '⚠️ Please pick your rank from the dropdown again, then verify.' });
+        const typed = interaction.fields.getTextInputValue('roblox_username');
+        const rbx = await robloxGroupCheck(typed);
+        if (!rbx) return interaction.editReply({ content: `❌ I couldn't find a Roblox account called **${typed.slice(0, 40)}**. Check the spelling and press **Verify** again (use your username, not your display name).` });
+        pendingRankPick.delete(userId);
+        return requestRankApproval(interaction, config, client, rankPick, rbx);
     }
 
     // ── DM method — start ─────────────────────────────────────────────────────
