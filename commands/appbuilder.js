@@ -282,6 +282,70 @@ async function sendCloseStep(interaction, session, client, isUpdate = false) {
 
 // ─── Status board refresh ─────────────────────────────────────────────────────
 
+// ── Application board banner (same look as the session banner) ────────────────
+// Drawn fresh each time the board updates, with live Open / Closed counts.
+// (The old image was a Discord CDN link — those links expire, so it vanished.)
+async function buildBoardBanner(forms) {
+    try {
+        const path = require('path');
+        const { AttachmentBuilder } = require('discord.js');
+        const { createCanvas, loadImage, GlobalFonts } = require('@napi-rs/canvas');
+        try { GlobalFonts.registerFromPath(path.join(__dirname, 'banner-font-bold.ttf'), 'KaviaFont'); } catch {}
+        try { GlobalFonts.registerFromPath(path.join(__dirname, 'banner-font-regular.ttf'), 'KaviaFontReg'); } catch {}
+        const openCount = forms.filter(f => f.open).length + 1; // +1 = Barista (Interview Center, always open)
+        const closedCount = forms.filter(f => !f.open).length;
+
+        const BW = 1200, BH = 300;
+        const canvas = createCanvas(BW, BH);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(await loadImage(path.join(__dirname, 'banner-bg1.png')), 0, 0, BW, BH);
+        ctx.fillStyle = 'rgba(10,0,25,0.32)';
+        ctx.fillRect(0, 0, BW, BH);
+
+        ctx.save();
+        ctx.font = 'bold 100px KaviaFont, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.shadowColor = 'rgba(200,80,255,0.9)'; ctx.shadowBlur = 32; ctx.fillStyle = 'rgba(200,80,255,0.4)';
+        ctx.fillText('KAVIA CAFÉ', BW / 2, 108);
+        ctx.shadowBlur = 14; ctx.fillStyle = 'rgba(200,80,255,0.3)';
+        ctx.fillText('KAVIA CAFÉ', BW / 2, 108);
+        ctx.shadowBlur = 0; ctx.fillStyle = '#ffffff';
+        ctx.fillText('KAVIA CAFÉ', BW / 2, 108);
+        ctx.restore();
+
+        ctx.save();
+        ctx.font = '26px KaviaFontReg, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(220,185,255,0.95)';
+        ctx.fillText('Applications  ·  Join the Team', BW / 2, 142);
+        ctx.restore();
+
+        const pills = [
+            { label: `${openCount} Open`,     bg: 'rgba(20,90,55,0.85)', fg: 'rgba(170,255,200,1)' },
+            { label: `${closedCount} Closed`, bg: 'rgba(60,55,75,0.85)', fg: 'rgba(215,210,230,1)' },
+            { label: 'APPLY BELOW',           bg: 'rgba(110,20,70,0.82)', fg: 'rgba(255,175,230,1)', glow: true },
+        ];
+        ctx.save();
+        ctx.font = 'bold 22px KaviaFont, sans-serif';
+        const PAD_X = 18, GAP = 16, R = 20, py = 200, ph = 44;
+        const widths = pills.map(p => ctx.measureText(p.label).width + PAD_X * 2);
+        let px = (BW - (widths.reduce((a, b) => a + b, 0) + GAP * (pills.length - 1))) / 2;
+        pills.forEach((p, i) => {
+            ctx.beginPath(); ctx.roundRect(px, py, widths[i], ph, R); ctx.fillStyle = p.bg; ctx.fill();
+            if (p.glow) { ctx.shadowColor = 'rgba(220,60,180,0.8)'; ctx.shadowBlur = 14; }
+            ctx.fillStyle = p.fg; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(p.label, px + widths[i] / 2, py + ph / 2 + 1);
+            ctx.shadowBlur = 0;
+            px += widths[i] + GAP;
+        });
+        ctx.restore();
+        return new AttachmentBuilder(canvas.toBuffer('image/png'), { name: 'applications.png' });
+    } catch (err) {
+        console.error('[board banner] failed:', err.message);
+        return null;
+    }
+}
+
 async function refreshStatusBoard(client) {
     try {
         const { AppForm, AppStatusBoard } = require('../db');
@@ -315,7 +379,7 @@ async function refreshStatusBoard(client) {
             )
             .setColor(0x5865f2)
             .setThumbnail('https://cdn.discordapp.com/attachments/1420962537096351836/1428133141377187940/kaviacafe_single.png')
-            .setImage('https://cdn.discordapp.com/attachments/1420962537096351836/1428133980720463942/kaviastaff_logo21.png')
+            
             .setFooter({ text: 'Last updated' })
             .setTimestamp();
 
@@ -366,13 +430,16 @@ async function refreshStatusBoard(client) {
             components.push(new ActionRowBuilder().addComponents(allButtons.slice(i, i + 5)));
         }
 
+        const banner = await buildBoardBanner(forms);
         for (const board of boards) {
             try {
                 const ch  = await client.channels.fetch(board.channelId).catch(() => null);
                 if (!ch) continue;
                 const msg = await ch.messages.fetch(board.messageId).catch(() => null);
                 if (!msg) continue;
-                await msg.edit({ embeds: [embed], components });
+                await msg.edit(banner
+                    ? { embeds: [EmbedBuilder.from(embed).setImage('attachment://applications.png')], components, files: [banner], attachments: [] }
+                    : { embeds: [embed], components });
                 const { AppStatusBoard } = require('../db');
                 await AppStatusBoard.findByIdAndUpdate(board._id, { updatedAt: new Date() });
             } catch (err) {
@@ -1921,7 +1988,7 @@ module.exports = {
                 )
                 .setColor(0x5865f2)
                 .setThumbnail('https://cdn.discordapp.com/attachments/1420962537096351836/1428133141377187940/kaviacafe_single.png')
-                .setImage('https://cdn.discordapp.com/attachments/1420962537096351836/1428133980720463942/kaviastaff_logo21.png')
+                
                 .setFooter({ text: 'Last updated' })
                 .setTimestamp();
 
@@ -1952,7 +2019,9 @@ module.exports = {
                 components.push(new ActionRowBuilder().addComponents(allButtons2.slice(i, i + 5)));
             }
 
-            const msg = await interaction.reply({ embeds: [embed], components, fetchReply: true });
+            const banner = await buildBoardBanner(forms);
+            if (banner) embed.setImage('attachment://applications.png');
+            const msg = await interaction.reply({ embeds: [embed], components, files: banner ? [banner] : [], fetchReply: true });
 
             // Save to AppStatusBoard
             try {
