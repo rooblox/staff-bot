@@ -327,35 +327,35 @@ async function refreshStatusBoard(client) {
                 .setLabel('Join Interview Center — Barista')
                 .setStyle(ButtonStyle.Link)
         ]);
+        let applyIdx = 0;
         for (const f of forms) {
             const dept = f.department || 'General';
             if (!deptButtons.has(dept)) deptButtons.set(dept, []);
             let btn;
             if (f.open) {
                 if (f.gameLink) {
-                    btn = new ButtonBuilder().setURL(f.gameLink).setLabel(`Apply — ${f.name}`).setStyle(ButtonStyle.Link);
+                    btn = styleApplyButton(new ButtonBuilder().setURL(f.gameLink).setLabel(`Apply — ${f.name}`).setStyle(ButtonStyle.Link), f, 0, { link: true });
                 } else if (f.redirectChannelId) {
                     let guildId = '';
                     try {
                         const postCh = await client.channels.fetch(f.openChannelId).catch(() => null);
                         guildId = postCh?.guildId || '';
                     } catch {}
-                    btn = new ButtonBuilder()
+                    btn = styleApplyButton(new ButtonBuilder()
                         .setURL(`https://discord.com/channels/${guildId}/${f.redirectChannelId}`)
                         .setLabel(`Apply — ${f.name}`)
-                        .setStyle(ButtonStyle.Link);
+                        .setStyle(ButtonStyle.Link), f, 0, { link: true });
                 } else {
-                    btn = new ButtonBuilder()
+                    btn = styleApplyButton(new ButtonBuilder()
                         .setCustomId(`app_apply_${f._id}`)
-                        .setLabel(`Apply — ${f.name}`)
-                        .setStyle(ButtonStyle.Success);
+                        .setLabel(`Apply — ${f.name}`), f, applyIdx++);
                 }
             } else {
-                btn = new ButtonBuilder()
+                btn = styleApplyButton(new ButtonBuilder()
                     .setCustomId(`app_closed_${f._id}`)
                     .setLabel(`${f.name} — Closed`)
                     .setStyle(ButtonStyle.Secondary)
-                    .setDisabled(true);
+                    .setDisabled(true), f, 0, { link: true });
             }
             deptButtons.get(dept).push(btn);
         }
@@ -1930,18 +1930,19 @@ module.exports = {
             deptButtons.set('Barista', [
                 new ButtonBuilder().setURL('https://www.roblox.com/games/88140934632053/Kavia-Cafe-Interview-Center').setLabel('Join Interview Center — Barista').setStyle(ButtonStyle.Link)
             ]);
+            let applyIdx = 0;
             for (const f of forms) {
                 const dept = f.department || 'General';
                 if (!deptButtons.has(dept)) deptButtons.set(dept, []);
                 let btn;
                 if (f.open) {
                     if (f.gameLink) {
-                        btn = new ButtonBuilder().setURL(f.gameLink).setLabel(`Apply — ${f.name}`).setStyle(ButtonStyle.Link);
+                        btn = styleApplyButton(new ButtonBuilder().setURL(f.gameLink).setLabel(`Apply — ${f.name}`).setStyle(ButtonStyle.Link), f, 0, { link: true });
                     } else {
-                        btn = new ButtonBuilder().setCustomId(`app_apply_${f._id}`).setLabel(`Apply — ${f.name}`).setStyle(ButtonStyle.Success);
+                        btn = styleApplyButton(new ButtonBuilder().setCustomId(`app_apply_${f._id}`).setLabel(`Apply — ${f.name}`), f, applyIdx++);
                     }
                 } else {
-                    btn = new ButtonBuilder().setCustomId(`app_closed_${f._id}`).setLabel(`${f.name} — Closed`).setStyle(ButtonStyle.Secondary).setDisabled(true);
+                    btn = styleApplyButton(new ButtonBuilder().setCustomId(`app_closed_${f._id}`).setLabel(`${f.name} — Closed`).setStyle(ButtonStyle.Secondary).setDisabled(true), f, 0, { link: true });
                 }
                 deptButtons.get(dept).push(btn);
             }
@@ -2265,6 +2266,44 @@ const resultLinksToText = links => (links || []).map(l => `${l.label} | ${l.url}
 
 // Picks an icon for a link button: the emoji the staff member put at the start of the
 // name, otherwise one based on the site (Discord, Roblox, docs…).
+// ── Apply-button look: colour + emoji per form ───────────────────────────────
+// Discord buttons only come in blurple, green, red and grey (grey = closed), so
+// open Apply buttons alternate blurple → green so neighbours never match (no red —
+// it looks like "closed"), and each one gets an emoji that fits the form's name.
+const APPLY_STYLES = [ButtonStyle.Primary, ButtonStyle.Success];
+const APPLY_EMOJIS = [
+    [/alliance|partner/i, '🤝'],
+    [/beta|test/i, '🧪'],
+    [/tik\s*tok|media|content|video|photo|graphic|design/i, '🎬'],
+    [/public\s*relation|\bpr\b/i, '📣'],
+    [/vice\s*pres|\bvp\b|president/i, '🎖️'],
+    [/\bshr\b|senior\s*high/i, '💎'],
+    [/high\s*rank|\bhr\b/i, '👑'],
+    [/\bmr\b|mr\+|middle\s*rank/i, '⭐'],
+    [/\blr\b|low\s*rank/i, '🌱'],
+    [/mod|security|staff\s*team/i, '🛡️'],
+    [/host|event/i, '🎤'],
+    [/dev|build|script/i, '💻'],
+    [/barista|cafe|café|kitchen|chef/i, '☕'],
+    [/train/i, '🎓'],
+    [/support|help/i, '💬'],
+];
+function applyButtonLook(form, index = 0) {
+    const name = String(form?.name || '');
+    const startsWithEmoji = /^\p{Extended_Pictographic}/u.test(name.trim());
+    const hit = APPLY_EMOJIS.find(([re]) => re.test(name));
+    return {
+        style: APPLY_STYLES[index % APPLY_STYLES.length],
+        emoji: startsWithEmoji ? null : (hit ? hit[1] : '📝'),
+    };
+}
+function styleApplyButton(btn, form, index, { link = false } = {}) {
+    const look = applyButtonLook(form, index);
+    if (!link) btn.setStyle(look.style);
+    if (look.emoji) btn.setEmoji(look.emoji);
+    return btn;
+}
+
 function linkButtonLook(link) {
     const m = String(link.label).match(/^\s*(<a?:\w{2,32}:\d{15,25}>|(?:\p{Extended_Pictographic}|\p{Regional_Indicator})(?:️|‍(?:\p{Extended_Pictographic})|\p{Emoji_Modifier})*)\s*(.*)$/u);
     if (m && m[2].trim()) return { emoji: m[1], label: m[2].trim() };
@@ -2744,6 +2783,7 @@ async function handleResultMessagesButton(interaction) {
 }
 
 module.exports.appMessageContextCommand = appMessageContextCommand;
+module.exports.styleApplyButton = styleApplyButton;
 module.exports.appResult = {
     linkButtonLook, linkifyBracketNames, getGroupName, friendlyTemplate, handleMessagesPanel, mpMainView, mpLinksView,
     handleUseAsAppMessage, handleCtxComponent, splitMessageLinks, improveLinkLabels,

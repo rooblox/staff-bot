@@ -1273,16 +1273,18 @@ async function refreshStatusBoard(client) {
                 .setStyle(ButtonStyle.Link)
         ]);
 
+        const { styleApplyButton } = require('./appbuilder');
+        let applyIdx = 0;
         for (const f of forms) {
             const dept = f.department || 'General';
             if (!deptButtons.has(dept)) deptButtons.set(dept, []);
             let btn;
             if (f.open) {
                 if (f.gameLink) {
-                    btn = new ButtonBuilder()
+                    btn = styleApplyButton(new ButtonBuilder()
                         .setURL(f.gameLink)
                         .setLabel(`Apply — ${f.name}`)
-                        .setStyle(ButtonStyle.Link);
+                        .setStyle(ButtonStyle.Link), f, 0, { link: true });
                 } else if (f.redirectChannelId) {
                     // Redirect form — resolve the guild ID from the channel the button is posted in
                     let guildId = '';
@@ -1290,23 +1292,22 @@ async function refreshStatusBoard(client) {
                         const postCh = await client.channels.fetch(f.openChannelId).catch(() => null);
                         guildId = postCh?.guildId || '';
                     } catch {}
-                    btn = new ButtonBuilder()
+                    btn = styleApplyButton(new ButtonBuilder()
                         .setURL(`https://discord.com/channels/${guildId}/${f.redirectChannelId}`)
                         .setLabel(`Apply — ${f.name}`)
-                        .setStyle(ButtonStyle.Link);
+                        .setStyle(ButtonStyle.Link), f, 0, { link: true });
                 } else {
-                    btn = new ButtonBuilder()
+                    btn = styleApplyButton(new ButtonBuilder()
                         .setCustomId(`app_apply_${f._id}`)
-                        .setLabel(`Apply — ${f.name}`)
-                        .setStyle(ButtonStyle.Success);
+                        .setLabel(`Apply — ${f.name}`), f, applyIdx++);
                 }
             } else {
                 // Closed — show as disabled button so newly-created forms are visible on the board
-                btn = new ButtonBuilder()
+                btn = styleApplyButton(new ButtonBuilder()
                     .setCustomId(`app_closed_${f._id}`)
                     .setLabel(`${f.name} — Closed`)
                     .setStyle(ButtonStyle.Secondary)
-                    .setDisabled(true);
+                    .setDisabled(true), f, 0, { link: true });
             }
             deptButtons.get(dept).push(btn);
         }

@@ -6042,6 +6042,8 @@ client.once('clientReady', async () => {
         } catch (e) { console.error('[checkAppAutoClose error]', e); }
     }
     await checkAppAutoClose();
+    // Redraw the application board on startup so button changes show without opening/closing a form
+    try { await require('./commands/appbuilder').refreshStatusBoard(client); } catch (err) { console.error('[startup] board refresh failed:', err.message); }
     setInterval(checkAppAutoClose, 60 * 1000);
 
     // Session schedule reminders (24h / 12h / 10min DM reminders for claimed slots)
