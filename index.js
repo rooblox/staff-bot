@@ -1791,6 +1791,12 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
     }
 
     if (interaction.isStringSelectMenu()) {
+        // ========== /application setup · open · close · send — dropdowns ==========
+        if (interaction.customId.startsWith('appsetup_')) { await require('./commands/application').handleSetupSelect(interaction); return; }
+        if (interaction.customId.startsWith('appopen_'))  { await require('./commands/application').handleOpenSelect(interaction); return; }
+        if (interaction.customId.startsWith('appclose_form_')) { await require('./commands/application').handleCloseSelect(interaction); return; }
+        if (interaction.customId.startsWith('appsend_pick_'))  { await require('./commands/application').handleSendPick(interaction); return; }
+
         // ── Remind Me — session picker ────────────────────────────────────────────
         if (interaction.customId === 'ses_remindme_pick') {
             const sessionId = interaction.values?.[0];
@@ -1971,6 +1977,16 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
     }
 
     if (interaction.isButton()) { try {
+
+        // ========== /application setup · open — wizard buttons ==========
+        if (interaction.customId.startsWith('appsetup_addmore_') ||
+            interaction.customId.startsWith('appsetup_savequestions_') ||
+            interaction.customId.startsWith('appsetup_savelink_')) {
+            await require('./commands/application').handleSetupQuestionsButton(interaction);
+            return;
+        }
+        if (interaction.customId.startsWith('appsetup_')) { await require('./commands/application').handleSetupSelect(interaction); return; }
+        if (interaction.customId.startsWith('appopen_'))  { await require('./commands/application').handleOpenSelect(interaction); return; }
 
         // ========== BOT ONBOARDING — all ob_ buttons ==========
         if (interaction.customId?.startsWith('ob_')) {
@@ -5455,6 +5471,12 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
             interaction.customId.startsWith('abopen_modal_')) {
             if (await handleBuilderInteraction(interaction, client)) return;
         }
+
+        // ========== /application setup — modals ==========
+        if (interaction.customId === 'app_setup_details')              { await require('./commands/application').handleSetupDetails(interaction); return; }
+        if (interaction.customId.startsWith('app_setup_questions_'))   { await require('./commands/application').handleSetupModal(interaction); return; }
+        if (interaction.customId.startsWith('appsetup_manualch_'))     { await require('./commands/application').handleSetupManualChannel(interaction); return; }
+        if (interaction.customId.startsWith('appsetup_notifyrole_id_')) { await require('./commands/application').handleNotifyRoleModal(interaction); return; }
 
         // ========== APPLICATION OPEN — manual channel ID modal ==========
         if (interaction.customId.startsWith('appopen_manualch_')) {
