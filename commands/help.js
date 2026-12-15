@@ -22,7 +22,7 @@ const CATEGORIES = [
     { key: 'loa', emoji: '🌴', name: 'Leave of Absence', blurb: 'Requesting and managing LOAs',
       cmds: ['loa', 'loalist', 'loasetup'] },
     { key: 'tickets', emoji: '🎫', name: 'Tickets & Applications', blurb: 'Support tickets, applications and reviews',
-      cmds: ['ticketsetup', 'ticketstats', 'mytickets', 'showtranscripts', 'application', 'appbuilder', 'reviews', 'trollreview'] },
+      cmds: ['ticketsetup', 'ticketstats', 'mytickets', 'showtranscripts', 'appbuilder', 'reviews', 'trollreview'] },
     { key: 'utility', emoji: '🛠️', name: 'Utility', blurb: 'Reminders, DMs, giveaways and setup',
       cmds: ['remind', 'dm', 'birthday', 'checklist', 'giveaway', 'payment', 'status', 'setup', 'ping', 'help'] },
 ];
@@ -191,7 +191,7 @@ const SCENARIOS = [
     // ── Application messages ──
     { cmds: ['appmessages', 'appbuilder'],
       q: 'You want to change the message applicants get when they\'re declined for an application. What do you use?',
-      options: ['/appbuilder messages', '/application send', '/dm', '/notes'],
+      options: ['/appbuilder messages', '/appbuilder send', '/dm', '/notes'],
       explain: '`/appbuilder messages` opens a panel to add or edit the **Accepted**, **Declined** and **Pending** messages and their links for that form.' },
     { cmds: ['appmessages', 'appbuilder'],
       q: 'In a decline message, how do you mark where the applicant\'s name and the reason go?',

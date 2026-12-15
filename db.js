@@ -271,13 +271,19 @@ const appSubmissionSchema = new mongoose.Schema({
     submittedAt: Date,
     roblox: mongoose.Schema.Types.Mixed,  // { id, username, inGroup, rank, source } — group check at submit
     number: Number,                       // #N for this form (shown on the log post + queue)
-    logMessageIds: [String]               // every message of the log post (long apps span several)
+    logMessageIds: [String],              // every message of the log post (long apps span several)
+    claimedBy: String,                    // 👀 "I'm reviewing" — staff user ID
+    claimedByTag: String,
+    votesUp: [String],                    // 👍 staff user IDs
+    votesDown: [String]                   // 👎 staff user IDs
 }, { versionKey: false });
 
 // The live "still waiting" list at the bottom of each application log channel
 const appQueueBoardSchema = new mongoose.Schema({
     channelId: { type: String, unique: true },
-    messageId: String
+    messageId: String,
+    lastReminderAt: Date,                 // last "apps waiting over a day" ping (every 72h)
+    reminderMessageId: String
 }, { versionKey: false });
 const AppQueueBoard = mongoose.models.AppQueueBoard || mongoose.model('AppQueueBoard', appQueueBoardSchema);
 

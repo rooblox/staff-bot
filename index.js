@@ -1073,7 +1073,8 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
                 const waited = now - new Date(s.submittedAt).getTime();
                 const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
                 const link = mid ? ` · [Open](https://discord.com/channels/${ch.guildId}/${channelId}/${mid})` : '';
-                const line = `${waited > 24 * 3600000 ? '⚠️' : '🟡'} ${s.number ? `\`#${s.number}\` ` : ''}<@${s.userId}> · ${fmtWaiting(waited)}${link}`;
+                const extra = [s.claimedByTag ? `👀 ${String(s.claimedByTag).replace(/#0$/, '')}` : '', appVotesText(s)].filter(Boolean).join(' · ');
+                const line = `${waited > 24 * 3600000 ? '⚠️' : '🟡'} ${s.number ? `\`#${s.number}\` ` : ''}<@${s.userId}> · ${fmtWaiting(waited)}${extra ? ` · ${extra}` : ''}${link}`;
                 if (used + line.length + 30 > 1024) break;
                 lines.push(line); used += line.length + 1; shown++;
             }
@@ -1111,6 +1112,93 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
     }
 }
 
+// Second button row on an application: 👀 claim · 👍/👎 votes · 🔔 remind
+function appReviewRow(sub) {
+    const id = String(sub._id);
+    const up = sub.votesUp?.length || 0, down = sub.votesDown?.length || 0;
+    const claimed = sub.claimedByTag ? String(sub.claimedByTag).replace(/#0$/, '') : null;
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`app_claim_${id}`)
+            .setLabel(claimed ? `Reviewing: ${claimed}`.slice(0, 80) : "I'm reviewing")
+            .setEmoji('👀').setStyle(claimed ? ButtonStyle.Primary : ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`app_voteup_${id}`).setLabel(String(up)).setEmoji('👍').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`app_votedown_${id}`).setLabel(String(down)).setEmoji('👎').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`app_remind_${id}`).setLabel('🔔 Remind Me').setStyle(ButtonStyle.Secondary)
+    );
+}
+function appVotesText(sub) {
+    const up = sub.votesUp?.length || 0, down = sub.votesDown?.length || 0;
+    return up || down ? `👍${up} 👎${down}` : '';
+}
+
+// "📋 My Applications" — what the applicant sees
+async function buildMyApplications(userId) {
+    const { AppSubmission } = require('./db');
+    const subs = await AppSubmission.find({ userId }).sort({ submittedAt: -1 }).limit(10);
+    const embed = new EmbedBuilder().setTitle('📋 Your Applications').setColor(0x5865f2);
+    if (!subs.length) return embed.setDescription("You haven't sent any applications yet. Pick one on the applications board to apply!");
+    const lines = subs.map(s => {
+        const when = s.submittedAt ? ` · sent <t:${Math.floor(new Date(s.submittedAt).getTime() / 1000)}:R>` : '';
+        const name = `**${s.formName}**${s.number ? ` (#${s.number})` : ''}`;
+        if (s.status === 'passed')      return `✅ ${name} — **Accepted!**${when}`;
+        if (s.status === 'declined')    return `❌ ${name} — Declined${when}${s.declineReason ? `\n> ${String(s.declineReason).slice(0, 150)}` : ''}`;
+        if (s.status === 'ticket_sent') return `🎫 ${name} — Staff want to talk to you, please open a ticket${when}`;
+        return `🟡 ${name} — Waiting for review${s.claimedBy ? ' · 👀 a staff member is looking at it' : ''}${when}`;
+    });
+    return embed.setDescription(lines.join('\n\n').slice(0, 4000))
+        .setFooter({ text: 'Results are also posted in your ticket (or your DMs).' });
+}
+
+// ── Rank on accept (asks the staff member first) ──
+const RANK_PERM_ROLE_ID = '1493354187109433434';       // same as /changerank (main server)
+const RANK_PERM_ROLE_ID_2 = '1417859320321802362';     // same as /grouppromote (second server)
+async function canRankInGroup(client, userId) {
+    for (const [gid, rid] of [['1370892833182974035', RANK_PERM_ROLE_ID], ['1372680943592280217', RANK_PERM_ROLE_ID_2]]) {
+        const g = client.guilds.cache.get(gid) || await client.guilds.fetch(gid).catch(() => null);
+        const m = g ? await g.members.fetch(userId).catch(() => null) : null;
+        if (m?.roles.cache.has(rid)) return true;
+    }
+    return false;
+}
+async function buildRankOffer(client, sub, staffId) {
+    if (!sub.roblox?.id) return null;
+    const { getGroupRanks, getUserRankInGroup } = require('./commands/roblox');
+    const groupId = process.env.ROBLOX_MAIN_GROUP || ROBLOX_GROUP_ID;
+    const [current, ranks] = await Promise.all([getUserRankInGroup(groupId, sub.roblox.id), getGroupRanks(groupId)]);
+    const who = `**${sub.roblox.username}**`;
+    if (!current) return { content: `🎮 ${who} isn't in the Roblox group yet, so they can't be ranked. Rank them with \`/changerank\` once they join.` };
+    if (!(await canRankInGroup(client, staffId))) return { content: `🎮 ${who} is **${current.name}** in the Roblox group. You don't have ranking permission — ask someone who does to rank them.` };
+    const options = ranks.sort((a, b) => a.rank - b.rank).slice(0, 25).map(r => ({
+        label: r.name.slice(0, 100), value: String(r.id), description: r.id === current.id ? 'Their current rank' : undefined,
+    }));
+    if (!options.length) return null;
+    return {
+        content: `🎮 Do you want to rank ${who} in the Roblox group? They're currently **${current.name}**.\nPick a rank, or press **Don't rank**.`,
+        components: [
+            new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`app_rankpick_${sub._id}`).setPlaceholder('Pick their new rank…').addOptions(options)),
+            new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`app_rankskip_${sub._id}`).setLabel("Don't rank").setStyle(ButtonStyle.Secondary)),
+        ],
+    };
+}
+
+// Every 72 hours: if anything in this channel has waited over a day, ping the review role(s)
+const APP_REMINDER_EVERY_MS = 72 * 3600000;
+async function remindStaleApps(client, board) {
+    const { AppSubmission, AppForm, AppQueueBoard } = require('./db');
+    if (board.lastReminderAt && Date.now() - new Date(board.lastReminderAt).getTime() < APP_REMINDER_EVERY_MS) return false;
+    const stale = await AppSubmission.find({ logChannelId: board.channelId, status: 'pending', submittedAt: { $lt: new Date(Date.now() - 24 * 3600000) } });
+    if (!stale.length) return false;
+    const ch = await client.channels.fetch(board.channelId).catch(() => null);
+    if (!ch?.isTextBased()) return false;
+    const forms = await AppForm.find({ _id: { $in: [...new Set(stale.map(s => s.formId))] } }).catch(() => []);
+    const roles = [...new Set(forms.map(f => f.notifyRoleId || '1480839573390233702'))];
+    if (!roles.length) roles.push('1480839573390233702');
+    if (board.reminderMessageId) await ch.messages.fetch(board.reminderMessageId).then(m => m.delete()).catch(() => {});
+    const msg = await ch.send({ content: `${roles.map(r => `<@&${r}>`).join(' ')} ⚠️ **${stale.length}** application${stale.length === 1 ? ' has' : 's have'} been waiting over a day. Check the queue below 👇` }).catch(() => null);
+    await AppQueueBoard.updateOne({ _id: board._id }, { lastReminderAt: new Date(), reminderMessageId: msg?.id || null });
+    return true;
+}
+
 // Re-colour every part of an application's log post and show who handled it
 async function markAppDecided(client, sub, { status, byTag, reason = null }) {
     const look = {
@@ -1128,7 +1216,7 @@ async function markAppDecided(client, sub, { status, byTag, reason = null }) {
         const e = EmbedBuilder.from(m.embeds[0]).setColor(look.color);
         const title = m.embeds[0].title || '';
         if (i === 0) e.setTitle(`${look.tag} · ${title.replace(/^📋\s*/, '')}`.slice(0, 256));
-        if (i === ids.length - 1) e.setFooter({ text: look.footer });
+        if (i === ids.length - 1) e.setFooter({ text: look.footer + (appVotesText(sub) ? ` · ${appVotesText(sub)}` : '') });
         await m.edit({ content: m.content || null, embeds: [e], components: i === ids.length - 1 ? [] : m.components }).catch(() => {});
     }
     refreshAppQueue(client, sub.logChannelId);
@@ -1441,6 +1529,27 @@ async function postWeeklyStats(client) {
         const totalStaffLastWeek = allLogs.reduce((sum, l) => sum + (l.lastWeekCount || 0), 0);
         const staffMsgDiff = totalStaffMessages - totalStaffLastWeek;
 
+        // Applications reviewed this week (who passed / declined how many)
+        let appsField = null;
+        try {
+            const { AppSubmission } = require('./db');
+            const since = lastWeekStart, until = weekStart;
+            const [received, passed, declined, waiting] = await Promise.all([
+                AppSubmission.countDocuments({ submittedAt: { $gte: since, $lt: until } }),
+                AppSubmission.find({ status: 'passed', passedAt: { $gte: since, $lt: until } }, { passedBy: 1 }),
+                AppSubmission.find({ status: 'declined', declinedAt: { $gte: since, $lt: until } }, { declinedBy: 1 }),
+                AppSubmission.countDocuments({ status: 'pending' }),
+            ]);
+            const per = new Map();
+            for (const s of passed)   if (s.passedBy)   { const r = per.get(s.passedBy)   || { p: 0, d: 0 }; r.p++; per.set(s.passedBy, r); }
+            for (const s of declined) if (s.declinedBy) { const r = per.get(s.declinedBy) || { p: 0, d: 0 }; r.d++; per.set(s.declinedBy, r); }
+            const top = [...per.entries()].sort((a, b) => (b[1].p + b[1].d) - (a[1].p + a[1].d)).slice(0, 10)
+                .map(([uid, r], i) => `${['🥇', '🥈', '🥉'][i] || '•'} <@${uid}> — **${r.p + r.d}** reviewed (✅ ${r.p} · ❌ ${r.d})`);
+            appsField = { name: '📋 Applications', inline: false, value: (
+                `Received: **${received}** | Passed: **${passed.length}** | Declined: **${declined.length}** | Still waiting: **${waiting}**\n` +
+                (top.length ? `**Reviewers this week:**\n${top.join('\n')}` : 'No applications reviewed this week.')).slice(0, 1024) };
+        } catch (err) { console.error('[weekly stats] applications section failed:', err.message); }
+
         function arrow(val) { return val > 0 ? '📈' : val < 0 ? '📉' : '➡️'; }
         function sign(val) { return val > 0 ? `+${val}` : `${val}`; }
 
@@ -1484,6 +1593,7 @@ async function postWeeklyStats(client) {
             )
             .setFooter({ text: 'Kavià Café • Weekly Stats Report' })
             .setTimestamp();
+        if (appsField) statsEmbed.addFields(appsField);
 
         await channel.send({ embeds: [statsEmbed] });
 
@@ -1901,11 +2011,18 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
     }
 
     if (interaction.isStringSelectMenu()) {
-        // ========== /application setup · open · close · send — dropdowns ==========
-        if (interaction.customId.startsWith('appsetup_')) { await require('./commands/application').handleSetupSelect(interaction); return; }
-        if (interaction.customId.startsWith('appopen_'))  { await require('./commands/application').handleOpenSelect(interaction); return; }
-        if (interaction.customId.startsWith('appclose_form_')) { await require('./commands/application').handleCloseSelect(interaction); return; }
-        if (interaction.customId.startsWith('appsend_pick_'))  { await require('./commands/application').handleSendPick(interaction); return; }
+        // ── Rank on accept: picked a rank → confirm first ──
+        if (interaction.customId.startsWith('app_rankpick_')) {
+            const subId = interaction.customId.replace('app_rankpick_', '');
+            const roleId = interaction.values[0];
+            const label = interaction.component?.options?.find(o => o.value === roleId)?.label || 'that rank';
+            return interaction.update({
+                content: `🎮 Rank them to **${label}**? This changes their rank in the Roblox group.`,
+                components: [new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(`app_rankyes_${subId}_${roleId}`).setLabel(`Yes, rank to ${label}`.slice(0, 80)).setStyle(ButtonStyle.Success),
+                    new ButtonBuilder().setCustomId(`app_rankskip_${subId}`).setLabel("Don't rank").setStyle(ButtonStyle.Secondary))],
+            });
+        }
 
         // ── Remind Me — session picker ────────────────────────────────────────────
         if (interaction.customId === 'ses_remindme_pick') {
@@ -2088,16 +2205,6 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
 
     if (interaction.isButton()) { try {
 
-        // ========== /application setup · open — wizard buttons ==========
-        if (interaction.customId.startsWith('appsetup_addmore_') ||
-            interaction.customId.startsWith('appsetup_savequestions_') ||
-            interaction.customId.startsWith('appsetup_savelink_')) {
-            await require('./commands/application').handleSetupQuestionsButton(interaction);
-            return;
-        }
-        if (interaction.customId.startsWith('appsetup_')) { await require('./commands/application').handleSetupSelect(interaction); return; }
-        if (interaction.customId.startsWith('appopen_'))  { await require('./commands/application').handleOpenSelect(interaction); return; }
-
         // ========== BOT ONBOARDING — all ob_ buttons ==========
         if (interaction.customId?.startsWith('ob_')) {
             if (await handleOnboardingInteraction(interaction, client)) return;
@@ -2204,7 +2311,7 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
                 });
 
                 if (!form) {
-                    await interaction.channel.send({ content: '⚠️ Staff: the alliance application form hasn\'t been set up yet. Use `/application send` to drop it in manually.' });
+                    await interaction.channel.send({ content: '⚠️ Staff: the alliance application form hasn\'t been set up yet. Use `/appbuilder send` to drop it in manually.' });
                 }
             } catch (err) {
                 console.error('[alliance meets handler error]', err);
@@ -4257,7 +4364,9 @@ if (interaction.customId.startsWith('dmreply_')) {
                     .setDescription(`Your application for **${form.name}** has been submitted. You'll be notified when it's been reviewed.` +
                         (notInGroup ? `\n\n⚠️ **You're not in the Kavià Café Roblox group yet.** Please join it with the button below — you need to be in the group to be accepted.` : ''))
                     .setColor(0x57f287).setTimestamp()],
-                    components: notInGroup ? [new ActionRowBuilder().addComponents(joinGroupButton())] : [] });
+                    components: [new ActionRowBuilder().addComponents(
+                        require('./commands/appbuilder').myApplicationsButton(),
+                        ...(notInGroup ? [joinGroupButton()] : []))] });
 
                 // ── STEP 2b: Post the Pending message in their ticket (if they have one) ──
                 try {
@@ -4346,10 +4455,10 @@ if (interaction.customId.startsWith('dmreply_')) {
                         const logButtons = [
                             new ButtonBuilder().setCustomId(`app_pass_${submission._id}`).setLabel('✅ Pass').setStyle(ButtonStyle.Success),
                             ...(!existingPRTicket ? [new ButtonBuilder().setCustomId(`app_ticket_${submission._id}`).setLabel('🎫 Send to Ticket').setStyle(ButtonStyle.Primary)] : []),
-                            new ButtonBuilder().setCustomId(`app_decline_${submission._id}`).setLabel('❌ Decline').setStyle(ButtonStyle.Danger),
-                            new ButtonBuilder().setCustomId(`app_remind_${submission._id}`).setLabel('🔔 Remind Me').setStyle(ButtonStyle.Secondary)
+                            new ButtonBuilder().setCustomId(`app_decline_${submission._id}`).setLabel('❌ Decline').setStyle(ButtonStyle.Danger)
                         ];
                         const logRow = new ActionRowBuilder().addComponents(logButtons);
+                        const reviewRow = appReviewRow(submission);
 
                         // Send all embeds; ping on the first, buttons on the last
                         const notifyRoleId = form.notifyRoleId || '1480839573390233702';
@@ -4359,7 +4468,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             const isLast = ei === embeds.length - 1;
                             logMsg = await logChannel.send({
                                 content: ei === 0 ? `<@&${notifyRoleId}> — new application from <@${interaction.user.id}>` : undefined,
-                                embeds: [embeds[ei]], components: isLast ? [logRow] : []
+                                embeds: [embeds[ei]], components: isLast ? [logRow, reviewRow] : []
                             });
                             logMessageIds.push(logMsg.id);
                         }
@@ -4418,6 +4527,77 @@ if (interaction.customId.startsWith('dmreply_')) {
             await interaction.update({ components: [] });
             await interaction.followUp({ embeds: [qEmbed], components });
             return;
+        }
+
+        // ── 📋 My Applications (board + submitted DM) ──
+        if (interaction.customId === 'app_mystatus') {
+            await interaction.deferReply({ flags: 64 });
+            await interaction.editReply({ embeds: [await buildMyApplications(interaction.user.id)] });
+            return;
+        }
+
+        // ── 👀 I'm reviewing / 👍 / 👎 on an application ──
+        if (interaction.customId.startsWith('app_claim_') || interaction.customId.startsWith('app_voteup_') || interaction.customId.startsWith('app_votedown_')) {
+            const kind = interaction.customId.startsWith('app_claim_') ? 'claim' : interaction.customId.startsWith('app_voteup_') ? 'up' : 'down';
+            const subId = interaction.customId.replace(/^app_(claim|voteup|votedown)_/, '');
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findById(subId);
+            if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
+            if (sub.status !== 'pending') return interaction.reply({ content: `❌ This application was already ${sub.status === 'ticket_sent' ? 'sent to a ticket' : sub.status}.`, flags: 64 });
+            const me = interaction.user;
+            let note = null;
+            if (kind === 'claim') {
+                if (!sub.claimedBy) { sub.claimedBy = me.id; sub.claimedByTag = me.username; }
+                else if (sub.claimedBy === me.id) { sub.claimedBy = null; sub.claimedByTag = null; }
+                else note = `👀 **${sub.claimedByTag}** is already reviewing this one. You can still Pass or Decline it if you need to.`;
+            } else {
+                const mine = kind === 'up' ? 'votesUp' : 'votesDown', other = kind === 'up' ? 'votesDown' : 'votesUp';
+                sub[other] = (sub[other] || []).filter(x => x !== me.id);
+                sub[mine] = (sub[mine] || []).includes(me.id) ? sub[mine].filter(x => x !== me.id) : [...(sub[mine] || []), me.id];
+            }
+            if (note) return interaction.reply({ content: note, flags: 64 });
+            await sub.save();
+            const rows = interaction.message.components.map(r => ActionRowBuilder.from(r));
+            const idx = rows.findIndex(r => r.components.some(c => c.data?.custom_id?.startsWith('app_claim_') || c.data?.custom_id?.startsWith('app_remind_')));
+            rows[idx === -1 ? rows.length : idx] = appReviewRow(sub);
+            await interaction.update({ components: rows.slice(0, 5) });
+            refreshAppQueue(client, sub.logChannelId);
+            return;
+        }
+
+        // ── Rank on accept: skip ──
+        if (interaction.customId.startsWith('app_rankskip_')) {
+            return interaction.update({ content: "👍 Okay, they weren't ranked. You can always use `/changerank` later.", components: [] });
+        }
+        // ── Rank on accept: confirmed ──
+        if (interaction.customId.startsWith('app_rankyes_')) {
+            const [subId, roleId] = interaction.customId.replace('app_rankyes_', '').split('_');
+            await interaction.update({ content: '⏳ Ranking them…', components: [] });
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findById(subId);
+            if (!sub?.roblox?.id) return interaction.editReply({ content: '❌ No Roblox account saved for this application.' });
+            if (!(await canRankInGroup(client, interaction.user.id))) return interaction.editReply({ content: "❌ You don't have ranking permission." });
+            const { getGroupRanks, getUserRankInGroup, setRank } = require('./commands/roblox');
+            const groupId = process.env.ROBLOX_MAIN_GROUP || ROBLOX_GROUP_ID;
+            const [current, ranks] = await Promise.all([getUserRankInGroup(groupId, sub.roblox.id), getGroupRanks(groupId)]);
+            const newRole = ranks.find(r => String(r.id) === roleId);
+            if (!current || !newRole) return interaction.editReply({ content: "❌ Couldn't find their current rank or that rank. Try `/changerank` instead." });
+            const ok = await setRank(groupId, sub.roblox.id, newRole.id);
+            if (!ok) return interaction.editReply({ content: '❌ Ranking failed. Make sure the bot account has ranking permissions, or use `/changerank`.' });
+            try {
+                const logCh = process.env.RANKING_LOG_CHANNEL ? await client.channels.fetch(process.env.RANKING_LOG_CHANNEL).catch(() => null) : null;
+                if (logCh?.isTextBased()) await logCh.send({ embeds: [new EmbedBuilder()
+                    .setTitle('🎉 Ranked After Application').setColor(0x2ECC71)
+                    .addFields(
+                        { name: '🎮 Roblox Username', value: sub.roblox.username, inline: true },
+                        { name: '👤 Discord User', value: `<@${sub.userId}>`, inline: true },
+                        { name: '📋 Application', value: `${sub.formName}${sub.number ? ` #${sub.number}` : ''}`, inline: true },
+                        { name: '⬅️ Old Rank', value: current.name, inline: true },
+                        { name: '➡️ New Rank', value: newRole.name, inline: true },
+                        { name: '👮 Actioned By', value: interaction.user.tag, inline: true })
+                    .setFooter({ text: 'Kavià Café • Ranking System' }).setTimestamp()] });
+            } catch {}
+            return interaction.editReply({ content: `✅ Ranked **${sub.roblox.username}**: ${current.name} → **${newRole.name}**.` });
         }
 
         if (interaction.customId.startsWith('app_pass_')) {
@@ -5563,12 +5743,6 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
             if (await handleBuilderInteraction(interaction, client)) return;
         }
 
-        // ========== /application setup — modals ==========
-        if (interaction.customId === 'app_setup_details')              { await require('./commands/application').handleSetupDetails(interaction); return; }
-        if (interaction.customId.startsWith('app_setup_questions_'))   { await require('./commands/application').handleSetupModal(interaction); return; }
-        if (interaction.customId.startsWith('appsetup_manualch_'))     { await require('./commands/application').handleSetupManualChannel(interaction); return; }
-        if (interaction.customId.startsWith('appsetup_notifyrole_id_')) { await require('./commands/application').handleNotifyRoleModal(interaction); return; }
-
         // ========== APPLICATION OPEN — manual channel ID modal ==========
         if (interaction.customId.startsWith('appopen_manualch_')) {
             await require('./commands/application').handleOpenManualChannel(interaction);
@@ -5636,6 +5810,12 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 await interaction.editReply({ content:
                     `${accepting ? '✅ Application passed.' : '✅ Application declined (they can resubmit once).'} ${appResult.describeDelivery(result)}` + groupWarn +
                     (errors.length ? `\n⚠️ Some links were skipped:\n${errors.join('\n')}` : '') });
+
+                // Passed → ask if they want to rank them in the Roblox group too
+                if (accepting) {
+                    const offer = await buildRankOffer(client, sub, interaction.user.id).catch(err => { console.error('[rank offer]', err.message); return null; });
+                    if (offer) await interaction.followUp({ ...offer, flags: 64 }).catch(() => {});
+                }
             } catch (err) {
                 console.error('Error reviewing application:', err);
                 try { await interaction.editReply({ content: `❌ Error ${accepting ? 'passing' : 'declining'} application.` }); } catch {}
@@ -6133,7 +6313,10 @@ client.once('clientReady', async () => {
     const refreshAllAppQueues = async () => {
         try {
             const { AppQueueBoard } = require('./db');
-            for (const b of await AppQueueBoard.find({})) await refreshAppQueue(client, b.channelId);
+            for (const b of await AppQueueBoard.find({})) {
+                if (await remindStaleApps(client, b)) await refreshAppQueue(client, b.channelId, { moveToBottom: true });
+                else await refreshAppQueue(client, b.channelId);
+            }
         } catch (err) { console.error('[app queue] periodic refresh failed:', err.message); }
     };
     refreshAllAppQueues();

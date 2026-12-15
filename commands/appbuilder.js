@@ -424,8 +424,9 @@ async function refreshStatusBoard(client) {
             deptButtons.get(dept).push(btn);
         }
         // Pack all buttons together into rows of 5 (instead of one row per dept)
-        const allButtons = [];
+        let allButtons = [];
         for (const [, buttons] of deptButtons) allButtons.push(...buttons);
+        allButtons = [...allButtons.slice(0, 24), myApplicationsButton()];
         for (let i = 0; i < allButtons.length && components.length < 5; i += 5) {
             components.push(new ActionRowBuilder().addComponents(allButtons.slice(i, i + 5)));
         }
@@ -2013,8 +2014,9 @@ module.exports = {
                 }
                 deptButtons.get(dept).push(btn);
             }
-            const allButtons2 = [];
+            let allButtons2 = [];
             for (const [, buttons] of deptButtons) allButtons2.push(...buttons);
+            allButtons2 = [...allButtons2.slice(0, 24), myApplicationsButton()];
             for (let i = 0; i < allButtons2.length && components.length < 5; i += 5) {
                 components.push(new ActionRowBuilder().addComponents(allButtons2.slice(i, i + 5)));
             }
@@ -2366,6 +2368,11 @@ function applyButtonLook(form, index = 0) {
         emoji: startsWithEmoji ? null : (hit ? hit[1] : '📝'),
     };
 }
+// "Check My Applications" — on the board and in the applicant's "submitted" DM
+function myApplicationsButton() {
+    return new ButtonBuilder().setCustomId('app_mystatus').setLabel('My Applications').setEmoji('📋').setStyle(ButtonStyle.Secondary);
+}
+
 function styleApplyButton(btn, form, index, { link = false } = {}) {
     const look = applyButtonLook(form, index);
     if (!link) btn.setStyle(look.style);
@@ -2853,6 +2860,7 @@ async function handleResultMessagesButton(interaction) {
 
 module.exports.appMessageContextCommand = appMessageContextCommand;
 module.exports.styleApplyButton = styleApplyButton;
+module.exports.myApplicationsButton = myApplicationsButton;
 module.exports.appResult = {
     linkButtonLook, linkifyBracketNames, getGroupName, friendlyTemplate, handleMessagesPanel, mpMainView, mpLinksView,
     handleUseAsAppMessage, handleCtxComponent, splitMessageLinks, improveLinkLabels,

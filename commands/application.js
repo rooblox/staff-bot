@@ -367,7 +367,9 @@ module.exports = {
     refreshStatusBoard,
     parseQuestion,
 
-    data: new SlashCommandBuilder()
+    // /application is retired — everything lives in /appbuilder now. Renamed from `data`
+    // so the command loader skips it; this file still runs the apply flow (pendingDMs etc).
+    retiredCommandData: new SlashCommandBuilder()
         .setName('application')
         .setDescription('Application form system')
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
