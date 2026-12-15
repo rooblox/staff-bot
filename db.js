@@ -275,7 +275,8 @@ const appSubmissionSchema = new mongoose.Schema({
     claimedBy: String,                    // 👀 "I'm reviewing" — staff user ID
     claimedByTag: String,
     votesUp: [String],                    // 👍 staff user IDs
-    votesDown: [String]                   // 👎 staff user IDs
+    votesDown: [String],                  // 👎 staff user IDs
+    ticketChannelId: String               // the ticket this application is linked to (results go there)
 }, { versionKey: false });
 
 // The live "still waiting" list at the bottom of each application log channel

@@ -2427,27 +2427,25 @@ function buildResultPayload(type, text, links, vars) {
 }
 
 // Find the applicant's open ticket channel (prefers the form's ticket server, newest first)
-async function findApplicantTicketChannel(client, userId, form) {
+// Only the ticket LINKED to this application (the applicant or staff picked it) —
+// never "whatever ticket they have open", so 2-3 apps don't all land in one ticket.
+async function findApplicantTicketChannel(client, userId, form, sub = null) {
     try {
+        if (!sub?.ticketChannelId) return null;
         const { Ticket } = require('../db');
-        const tickets = await Ticket.find({ userId, status: { $in: ['open', 'claimed'] } }).sort({ createdAt: -1 }).limit(10);
-        const ordered = [
-            ...tickets.filter(t => form?.ticketServerId && t.serverId === form.ticketServerId),
-            ...tickets.filter(t => !(form?.ticketServerId && t.serverId === form.ticketServerId)),
-        ];
-        for (const t of ordered) {
-            const ch = await client.channels.fetch(t.channelId).catch(() => null);
-            if (ch?.isTextBased()) return ch;
-        }
+        const t = await Ticket.findOne({ channelId: sub.ticketChannelId, status: { $in: ['open', 'claimed'] } });
+        if (!t) return null;
+        const ch = await client.channels.fetch(t.channelId).catch(() => null);
+        if (ch?.isTextBased()) return ch;
     } catch (err) { console.error('[appResult] ticket lookup failed:', err.message); }
     return null;
 }
 
 // Posts in their ticket (pinging them) or falls back to DM.
 // Returns { where: 'ticket'|'dm'|'none', channelId? }
-async function deliverAppResult(client, { type, form, userId, text, links, vars, dmFallback = true }) {
+async function deliverAppResult(client, { type, form, userId, text, links, vars, dmFallback = true, sub = null }) {
     const payload = buildResultPayload(type, text, links, { ...vars, client });
-    const ticket = await findApplicantTicketChannel(client, userId, form);
+    const ticket = await findApplicantTicketChannel(client, userId, form, sub);
     if (ticket) {
         const sent = await ticket.send({ content: `<@${userId}>`, allowedMentions: { users: [userId] }, ...payload }).catch(err => { console.error('[appResult] ticket send failed:', err.message); return null; });
         if (sent) return { where: 'ticket', channelId: ticket.id };
@@ -2459,8 +2457,8 @@ async function deliverAppResult(client, { type, form, userId, text, links, vars,
 }
 
 const describeDelivery = r => r.where === 'ticket' ? `Posted in their ticket <#${r.channelId}>.`
-    : r.where === 'dm' ? 'They have no open ticket, so it was sent to their **DMs**.'
-    : '⚠️ They have no open ticket and their DMs are closed, so the message **could not be delivered**.';
+    : r.where === 'dm' ? 'No ticket is linked to this application, so it was sent to their **DMs**.'
+    : '⚠️ No ticket is linked to this application and their DMs are closed, so the message **could not be delivered**.';
 
 // Modal shown by /appbuilder messages
 function buildResultTemplateModal(form, type) {

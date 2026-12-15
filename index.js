@@ -1131,6 +1131,30 @@ function appVotesText(sub) {
     return up || down ? `👍${up} 👎${down}` : '';
 }
 
+// ── Linking applications ↔ tickets ──
+// Asked in DMs right after submitting, when they already have a ticket open
+function appLinkQuestion(sub, ticketChannels) {
+    const label = `**${sub.formName}**${sub.number ? ` (#${sub.number})` : ''}`;
+    const row = new ActionRowBuilder().addComponents(
+        ...ticketChannels.slice(0, 3).map(c => new ButtonBuilder().setCustomId(`applink_${sub._id}_${c.id}`)
+            .setLabel(`Yes — #${c.name}`.slice(0, 80)).setStyle(ButtonStyle.Success)),
+        new ButtonBuilder().setCustomId(`applink_${sub._id}_none`).setLabel("No, it's about something else").setStyle(ButtonStyle.Secondary));
+    return { embeds: [new EmbedBuilder().setColor(0xf1c40f).setTitle('🎫 You already have a ticket open')
+        .setDescription(`Is ${ticketChannels.length === 1 ? `your ticket <#${ticketChannels[0].id}>` : 'one of your open tickets'} about your ${label} application?\n\nIf you say yes, updates about this application will be posted there. Otherwise they'll come to your DMs.`)],
+        components: [row] };
+}
+// Asked inside a brand-new ticket when they have applications without a ticket
+function appLinkTicketQuestion(userId, subs, ticketChannelId) {
+    const row = new ActionRowBuilder().addComponents(
+        ...subs.slice(0, 4).map(s => new ButtonBuilder().setCustomId(`applink_${s._id}_${ticketChannelId}`)
+            .setLabel(`${s.formName}${s.number ? ` #${s.number}` : ''}`.slice(0, 80)).setEmoji('📋').setStyle(ButtonStyle.Primary)),
+        new ButtonBuilder().setCustomId(`applink_none_${ticketChannelId}`).setLabel('Something else').setStyle(ButtonStyle.Secondary));
+    return { content: `<@${userId}>`, allowedMentions: { users: [userId] },
+        embeds: [new EmbedBuilder().setColor(0xf1c40f).setTitle('📋 Is this ticket about an application?')
+            .setDescription(subs.length === 1 ? 'You have an application waiting. Is this ticket about it?' : 'You have applications waiting. Which one is this ticket about? (Pick one — each application gets its own ticket.)')],
+        components: [row] };
+}
+
 // "📋 My Applications" — what the applicant sees
 async function buildMyApplications(userId) {
     const { AppSubmission } = require('./db');
@@ -4373,11 +4397,19 @@ if (interaction.customId.startsWith('dmreply_')) {
                     const { appResult } = require('./commands/appbuilder');
                     const tpl = appResult.getResultTemplate(form, 'pending');
                     await appResult.deliverAppResult(client, {
-                        type: 'pending', form, userId: interaction.user.id, text: tpl.text, links: tpl.links,
+                        type: 'pending', form, userId: interaction.user.id, text: tpl.text, links: tpl.links, sub: submission,
                         vars: { userId: interaction.user.id, username: interaction.user.username, form: form.name, groupName: appResult.getGroupName(form, appSession.answers) },
                         dmFallback: false, // they already got the DM confirmation above
                     });
                 } catch (err) { console.error('[app submit] pending message failed:', err.message); }
+
+                // ── STEP 2c: Already have a ticket open? Ask if it's about THIS application ──
+                try {
+                    const open = await Ticket.find({ userId: interaction.user.id, status: { $in: ['open', 'claimed'] } }).sort({ createdAt: -1 }).limit(3);
+                    const chans = [];
+                    for (const t of open) { const c = await client.channels.fetch(t.channelId).catch(() => null); if (c) chans.push(c); }
+                    if (chans.length) await interaction.followUp(appLinkQuestion(submission, chans, { fromDM: true }));
+                } catch (err) { console.error('[app submit] ticket link question failed:', err.message); }
 
                 // ── STEP 3: Post to log channel (in its own try so it never kills the submission) ──
                 try {
@@ -4529,6 +4561,46 @@ if (interaction.customId.startsWith('dmreply_')) {
             return;
         }
 
+        // ── Link an application to a ticket (asked in DMs at submit, or in a new ticket) ──
+        if (interaction.customId.startsWith('applink_')) {
+            const [, subId, chId] = interaction.customId.split('_');
+            const { AppSubmission, AppForm } = require('./db');
+            if (subId === 'none') {
+                if (interaction.guild && interaction.message.mentions?.users?.size && !interaction.message.mentions.users.has(interaction.user.id) && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages))
+                    return interaction.reply({ content: '❌ Only the applicant (or staff) can answer this.', flags: 64 });
+                return interaction.update({ content: null, embeds: [new EmbedBuilder().setColor(0x95a5a6).setDescription('👍 Got it — this ticket isn\'t about an application.')], components: [] });
+            }
+            const sub = await AppSubmission.findById(subId);
+            if (!sub) return interaction.reply({ content: '❌ Application not found.', flags: 64 });
+            if (interaction.user.id !== sub.userId && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages))
+                return interaction.reply({ content: '❌ Only the applicant (or staff) can answer this.', flags: 64 });
+            const label = `**${sub.formName}**${sub.number ? ` (#${sub.number})` : ''}`;
+            if (chId === 'none') {
+                return interaction.update({ embeds: [new EmbedBuilder().setColor(0x95a5a6).setDescription(`👍 Got it — your ticket isn't about ${label}. Updates for it will come to your DMs.`)], components: [] });
+            }
+            await AppSubmission.findByIdAndUpdate(subId, { ticketChannelId: chId });
+            await interaction.update({ embeds: [new EmbedBuilder().setColor(0x57f287).setDescription(`✅ Linked! Updates about your ${label} application will be posted in <#${chId}>.`)], components: [] });
+            // Post the form's Pending message in the ticket so staff can see what it's about
+            try {
+                const ticketCh = await client.channels.fetch(chId).catch(() => null);
+                const form = await AppForm.findById(sub.formId).catch(() => null);
+                if (ticketCh?.isTextBased()) {
+                    const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+                    const logCh = mid && sub.logChannelId ? await client.channels.fetch(sub.logChannelId).catch(() => null) : null;
+                    await ticketCh.send({ embeds: [new EmbedBuilder().setColor(0x5865f2)
+                        .setDescription(`📋 This ticket is linked to <@${sub.userId}>'s ${label} application.` +
+                            (logCh ? `\nStaff: [view the application](https://discord.com/channels/${logCh.guildId}/${sub.logChannelId}/${mid})` : ''))] }).catch(() => {});
+                    if (form && sub.status === 'pending') {
+                        const { appResult } = require('./commands/appbuilder');
+                        const tpl = appResult.getResultTemplate(form, 'pending');
+                        await appResult.deliverAppResult(client, { type: 'pending', form, userId: sub.userId, text: tpl.text, links: tpl.links, sub: { ...sub.toObject(), ticketChannelId: chId }, dmFallback: false,
+                            vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, groupName: appResult.getGroupName(form, sub.answers) } });
+                    }
+                }
+            } catch (err) { console.error('[applink] ticket note failed:', err.message); }
+            return;
+        }
+
         // ── 📋 My Applications (board + submitted DM) ──
         if (interaction.customId === 'app_mystatus') {
             await interaction.deferReply({ flags: 64 });
@@ -4642,7 +4714,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                                 .setTimestamp()
                             ]
                         }).catch(() => {});
-                        await AppSubmission.findByIdAndUpdate(subId, { status: 'ticket_sent' }).catch(() => {});
+                        await AppSubmission.findByIdAndUpdate(subId, { status: 'ticket_sent', ticketChannelId: existingTicket.channelId }).catch(() => {});
                         await markAppDecided(client, sub, { status: 'ticket_sent', byTag: interaction.user.tag });
                         return interaction.reply({ content: `✅ Posted directly in their existing PR ticket <#${existingTicket.channelId}>.`, flags: 64 });
                     }
@@ -4695,12 +4767,20 @@ if (interaction.customId.startsWith('dmreply_')) {
             const reviewer = interaction.user;
             setTimeout(async () => {
                 try {
+                    const { AppSubmission: S2 } = require('./db');
+                    const fresh = await S2.findById(subId).catch(() => null) || sub;
+                    const mid = fresh.logMessageIds?.[fresh.logMessageIds.length - 1] || fresh.logMessageId;
+                    const url = mid && fresh.logChannelId ? `https://discord.com/channels/${interaction.guildId}/${fresh.logChannelId}/${mid}` : null;
+                    const done = fresh.status !== 'pending';
                     await reviewer.send({
                         embeds: [new EmbedBuilder()
                             .setTitle('🔔 Application Reminder')
-                            .setDescription(`You asked to be reminded about an application from **${sub.userTag}** for **${sub.formName}**.\n\nHead back to the log channel to review it.`)
-                            .setColor(0x3498db)
-                            .setTimestamp()]
+                            .setDescription(`You asked to be reminded about ${fresh.number ? `**#${fresh.number}** ` : 'an application '}from **${fresh.userTag}** for **${fresh.formName}**.` +
+                                (done ? `\n\n✅ It's already been handled (**${fresh.status.replace('_', ' ')}**), so nothing to do!` : ''))
+                            .setColor(done ? 0x57f287 : 0x3498db)
+                            .setTimestamp()],
+                        components: url ? [new ActionRowBuilder().addComponents(
+                            new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(url).setLabel('Go to application').setEmoji('📋'))] : []
                     });
                 } catch {}
             }, 60 * 60 * 1000); // 1 hour
@@ -4740,7 +4820,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             await logCh.send({ embeds: [updateEmbed] });
                         }
                     }
-                    await AppSubmission.findByIdAndUpdate(watch.submissionId, { status: 'ticket_opened' }).catch(() => {});
+                    await AppSubmission.findByIdAndUpdate(watch.submissionId, { status: 'ticket_opened', ticketChannelId: interaction.channelId }).catch(() => {});
                 } catch (err) { console.error('[appwatch yes]', err); }
 
                 await interaction.editReply({ content: `✅ Noted — the submission log has been updated with a link to this ticket.`, components: [], embeds: [] });
@@ -5325,8 +5405,17 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
 
                 // ── Application ticket watch: if this user was sent to ticket, alert staff ──
                 try {
-                    const { AppTicketWatch } = require('./db');
+                    const { AppTicketWatch, AppSubmission } = require('./db');
                     const watch = await AppTicketWatch.findOne({ userId: interaction.user.id, triggered: false, expiresAt: { $gt: new Date() } });
+                    // No staff watch → if they have recent applications without a ticket, ask which one this is for
+                    if (!watch) {
+                        const unlinked = await AppSubmission.find({
+                            userId: interaction.user.id, ticketChannelId: { $in: [null, ''] },
+                            status: { $in: ['pending', 'ticket_sent', 'ticket_opened'] },
+                            submittedAt: { $gt: new Date(Date.now() - 30 * 24 * 3600000) },
+                        }).sort({ submittedAt: -1 }).limit(4);
+                        if (unlinked.length) await ticketChannel.send(appLinkTicketQuestion(interaction.user.id, unlinked, ticketChannel.id)).catch(() => {});
+                    }
                     if (watch) {
                         await AppTicketWatch.findByIdAndUpdate(watch._id, { triggered: true });
                         // Post in the ticket channel asking staff to confirm
@@ -5796,7 +5885,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 // Post in their ticket (or DM if they don't have one)
                 const result = await appResult.deliverAppResult(client, {
                     type: accepting ? 'accepted' : 'declined',
-                    form, userId: sub.userId, text, links,
+                    form, userId: sub.userId, text, links, sub,
                     vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, groupName: appResult.getGroupName(form, sub.answers), ...appResult.staffVars(interaction) },
                 });
 
