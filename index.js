@@ -547,22 +547,24 @@ async function refreshTicketBoards() {
         try {
             const mine = open.filter(t => t.serverId === serverId);
             const waiting = [], unclaimed = [], quiet = [];
+            const pingRoles = new Set(), pingUsers = new Set();
             for (const t of mine) {
                 const ch = await client.channels.fetch(t.channelId).catch(() => null);
                 if (!ch) continue;
                 const idleH = (Date.now() - await lastHumanActivity(ch)) / 3600000;
                 const age = h => h >= 48 ? `${Math.floor(h / 24)}d` : `${Math.floor(h)}h`;
                 const line = `<#${t.channelId}> · <@${t.userId}> · quiet ${age(idleH)}`;
-                if (t.waitingRank) waiting.push(`${line} · → **${t.waitingRank.rankName}**`);
-                else if (!t.claimedBy && (Date.now() - new Date(t.createdAt).getTime()) > 12 * 3600000) unclaimed.push(`${line} · open ${age((Date.now() - new Date(t.createdAt).getTime()) / 3600000)}`);
-                else if (t.claimedBy && idleH >= 24) quiet.push(`${line} · claimed by <@${t.claimedBy}>`);
+                const roles = t.pingRoleIds?.length ? t.pingRoleIds : (t.pingRoleId ? [t.pingRoleId] : []);
+                if (t.waitingRank) { waiting.push(`${line} · → **${t.waitingRank.rankName}**`); if (t.claimedBy) pingUsers.add(t.claimedBy); else if (t.waitingRank.byId) pingUsers.add(t.waitingRank.byId); }
+                else if (!t.claimedBy && (Date.now() - new Date(t.createdAt).getTime()) > 12 * 3600000) { unclaimed.push(`${line} · open ${age((Date.now() - new Date(t.createdAt).getTime()) / 3600000)}`); roles.forEach(r => pingRoles.add(r)); }
+                else if (t.claimedBy && idleH >= 24) { quiet.push(`${line} · claimed by <@${t.claimedBy}>`); pingUsers.add(t.claimedBy); }
             }
             const total = waiting.length + unclaimed.length + quiet.length;
             const field = (name, arr) => ({ name: `${name} — ${arr.length}`, value: (arr.join('\n') || '—').slice(0, 1024) });
             const embed = new EmbedBuilder().setTitle('🎫 Tickets needing attention')
                 .setColor(total ? 0xE67E22 : 0x2ECC71)
                 .setDescription(total ? `**${total}** ticket${total === 1 ? '' : 's'} need someone. Click a ticket to jump to it.` : '✅ **All caught up!** No stuck tickets.')
-                .setFooter({ text: 'Updates every hour' }).setTimestamp();
+                .setFooter({ text: 'Updates every hour · pings once a day at 12 PM' }).setTimestamp();
             if (waiting.length)   embed.addFields(field('⏳ Waiting on rank', waiting));
             if (unclaimed.length) embed.addFields(field('🙋 Unclaimed over 12h', unclaimed));
             if (quiet.length)     embed.addFields(field('💤 Claimed but no reply in 24h+', quiet));
@@ -572,9 +574,21 @@ async function refreshTicketBoards() {
             if (!logChannelId) continue;
             const ch = await client.channels.fetch(logChannelId).catch(() => null);
             if (!ch?.isTextBased()) continue;
-            const msg = board?.messageId ? await ch.messages.fetch(board.messageId).catch(() => null) : null;
-            if (msg) await msg.edit({ embeds: [embed] }).catch(() => {});
-            else {
+            let msg = board?.messageId ? await ch.messages.fetch(board.messageId).catch(() => null) : null;
+            // Once a day (from 12 PM New York): re-post at the bottom and ping the ticket roles for unclaimed
+            // tickets + whoever claimed the quiet ones. The hourly updates in between are silent edits.
+            const nyNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+            const today = nyNow.toDateString();
+            const lastPing = board?.lastPingAt ? new Date(new Date(board.lastPingAt).toLocaleString('en-US', { timeZone: 'America/New_York' })).toDateString() : null;
+            const pingNow = total > 0 && nyNow.getHours() >= 12 && lastPing !== today && (pingRoles.size || pingUsers.size);
+            if (pingNow) {
+                if (msg) await msg.delete().catch(() => {});
+                const content = [...[...pingRoles].map(r => `<@&${r}>`), ...[...pingUsers].map(u => `<@${u}>`)].join(' ') + ' — these tickets need someone 👇';
+                const sent = await ch.send({ content, embeds: [embed], allowedMentions: { roles: [...pingRoles], users: [...pingUsers] } }).catch(() => null);
+                if (sent) await TicketBoard.findOneAndUpdate({ serverId }, { serverId, channelId: ch.id, messageId: sent.id, lastPingAt: new Date() }, { upsert: true });
+            } else if (msg) {
+                await msg.edit({ embeds: [embed] }).catch(() => {});
+            } else {
                 const sent = await ch.send({ embeds: [embed] }).catch(() => null);
                 if (sent) await TicketBoard.findOneAndUpdate({ serverId }, { serverId, channelId: ch.id, messageId: sent.id }, { upsert: true });
             }

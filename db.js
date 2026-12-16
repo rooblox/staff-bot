@@ -400,7 +400,7 @@ const Ticket = mongoose.model('Ticket', ticketSchema);
 const Review = mongoose.model('Review', reviewSchema);
 const TicketPanel = mongoose.model('TicketPanel', ticketPanelSchema);
 // The hourly "🎫 Tickets needing attention" board (one per server, in its ticket log channel)
-const ticketBoardSchema = new mongoose.Schema({ serverId: { type: String, unique: true }, channelId: String, messageId: String }, { versionKey: false });
+const ticketBoardSchema = new mongoose.Schema({ serverId: { type: String, unique: true }, channelId: String, messageId: String, lastPingAt: Date }, { versionKey: false });
 const TicketBoard = mongoose.models.TicketBoard || mongoose.model('TicketBoard', ticketBoardSchema);
 const Birthday = mongoose.model('Birthday', birthdaySchema);
 const Checklist = mongoose.model('Checklist', checklistSchema);
