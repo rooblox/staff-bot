@@ -11,13 +11,13 @@ module.exports = {
         .setDescription('Staff member to terminate')
         .setRequired(true))
     .addStringOption(option =>
-      option.setName('rank')
-        .setDescription('Their rank (leave blank and the bot fills it in)')
-        .setRequired(false))
-    .addStringOption(option =>
       option.setName('reason')
         .setDescription('Reason for termination')
         .setRequired(true))
+    .addStringOption(option =>
+      option.setName('rank')
+        .setDescription('Their rank (leave blank and the bot fills it in)')
+        .setRequired(false))
     .addStringOption(option =>
       option.setName('proof')
         .setDescription('Proof (optional)')
