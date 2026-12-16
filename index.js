@@ -1269,7 +1269,7 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
         const old = pending.filter(s => now - new Date(s.submittedAt).getTime() > 24 * 3600000).length;
         embed.setDescription(`**${pending.length}** application${pending.length === 1 ? '' : 's'} waiting for a decision` +
             (old ? ` · ⚠️ **${old}** waiting over a day` : '') +
-            '\nClick a button below (or **Open**) to jump to that application, then **Pass** or **Decline**.');
+            '\nPick one in the **dropdown** to Pass or Decline it right here, or click a button to read it first.');
         for (const [formName, subs] of [...byForm.entries()].slice(0, 25)) {
             const lines = [];
             let used = 0, shown = 0;
@@ -1289,7 +1289,15 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
 
     // One button per waiting app (oldest first, Discord allows 25)
     const components = [];
-    const btns = pending.slice(0, 25).map(s => {
+    // Row 1: pick any waiting application → Pass / Decline right there (works even if its old post has no buttons)
+    if (pending.length) components.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+        .setCustomId(`appq_pick_${channelId}`).setPlaceholder('✍️ Pass or Decline an application…')
+        .addOptions(pending.slice(0, 25).map(s => ({
+            label: `${s.number ? `#${s.number} ` : ''}${s.formName} · ${String(s.userTag || 'applicant').replace(/#0$/, '')}`.slice(0, 100),
+            description: `${s.status === 'pending' ? 'Waiting' : 'In a ticket'} · ${fmtWaiting(now - new Date(s.submittedAt).getTime())}`,
+            value: String(s._id),
+        })))));
+    const btns = pending.slice(0, 20).map(s => {
         const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
         if (!mid) return null;
         const waited = now - new Date(s.submittedAt).getTime();
@@ -1301,7 +1309,7 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
             .setEmoji(waited > 24 * 3600000 ? '⚠️' : '🟡');
     }).filter(Boolean);
     for (let i = 0; i < btns.length; i += 5) components.push(new ActionRowBuilder().addComponents(...btns.slice(i, i + 5)));
-    if (pending.length > 25) embed.setFooter({ text: `Buttons show the 25 oldest — ${pending.length - 25} more listed above · oldest first` });
+    if (pending.length > 20) embed.setFooter({ text: `Buttons show the 20 oldest — ${pending.length - 20} more listed above · oldest first` });
 
     let msg = board?.messageId ? await ch.messages.fetch(board.messageId).catch(() => null) : null;
     if (msg && moveToBottom) {
@@ -2243,6 +2251,24 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
     }
 
     if (interaction.isStringSelectMenu()) {
+        // ── Application queue: picked an application → Pass / Decline buttons ──
+        if (interaction.customId.startsWith('appq_pick_')) {
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findById(interaction.values[0]).catch(() => null);
+            if (!sub || !['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: '✅ That one was already handled.', flags: 64 });
+            const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+            const row = new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId(`app_pass_${sub._id}`).setLabel('✅ Pass').setStyle(ButtonStyle.Success),
+                new ButtonBuilder().setCustomId(`app_decline_${sub._id}`).setLabel('❌ Decline').setStyle(ButtonStyle.Danger));
+            if (mid) row.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Read it').setEmoji('📋')
+                .setURL(`https://discord.com/channels/${interaction.guildId}/${sub.logChannelId}/${mid}`));
+            return interaction.reply({ flags: 64, components: [row], embeds: [new EmbedBuilder().setColor(0x5865f2)
+                .setTitle(`${sub.number ? `#${sub.number} · ` : ''}${sub.formName}`)
+                .setDescription(`From <@${sub.userId}> · sent <t:${Math.floor(new Date(sub.submittedAt).getTime() / 1000)}:R>` +
+                    (sub.status !== 'pending' ? '\n🎫 Sent to a ticket — still needs a final Pass or Decline.' : '') +
+                    '\n\n**Decline** sends them your Declined message (ticket or DMs).')] });
+        }
+
         // ── ⏳ Waiting on Rank: picked the rank ──
         if (interaction.customId.startsWith('ticket_wrpick_')) {
             const caseId = interaction.customId.replace('ticket_wrpick_', '');
@@ -4913,7 +4939,7 @@ if (interaction.customId.startsWith('dmreply_')) {
             const { AppSubmission } = require('./db');
             const sub = await AppSubmission.findById(subId);
             if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
-            if (sub.status !== 'pending') return interaction.reply({ content: `❌ This application was already ${sub.status === 'ticket_sent' ? 'sent to a ticket' : sub.status}.`, flags: 64 });
+            if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
             const me = interaction.user;
             let note = null;
             if (kind === 'claim') {
@@ -6175,7 +6201,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
 
                 const sub = await AppSubmission.findById(subId);
                 if (!sub) return interaction.editReply({ content: '❌ Submission not found.' });
-                if (sub.status !== 'pending') return interaction.editReply({ content: `❌ Already ${sub.status}.` });
+                if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.editReply({ content: `❌ This application was already **${sub.status}**.` });
                 const form = await AppForm.findById(sub.formId).catch(() => null);
 
                 const reason = accepting ? null : interaction.fields.getTextInputValue('reason');
@@ -6188,7 +6214,7 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                     : { status: 'declined', declineReason: reason, declinedBy: interaction.user.id, declinedAt: new Date() });
 
                 // Update the log post (every part of it) + the queue
-                if (!sub.logMessageIds?.length && interaction.message?.id) sub.logMessageId = interaction.message.id;
+                if (!sub.logMessageIds?.length && !sub.logMessageId && interaction.message?.id) sub.logMessageId = interaction.message.id;
                 await markAppDecided(client, sub, { status: accepting ? 'passed' : 'declined', byTag: interaction.user.tag, reason });
 
                 // Post in their ticket (or DM if they don't have one)
