@@ -9,30 +9,43 @@ async function connectDB() {
     console.log('✅ Connected to MongoDB');
 }
 
+// Shared shape for warnings / strikes / terminations / demotions, incl. acknowledge + appeal tracking
+const punishmentFields = {
+    reason: String,
+    proof: String,
+    date: String,
+    department: String,
+    oldRank: String,                     // demotions
+    newRank: String,                     // demotions
+    addedBy: { id: String, username: String },
+    removed: Boolean,
+    removedBy: String,
+    removedReason: String,
+    removedAt: String,
+    presidential: Boolean,
+    appealable: { type: Boolean, default: true },
+    logChannelId: String,                // where it was logged (appeals go here too)
+    logMessageId: String,
+    dmFailed: Boolean,
+    acknowledgedAt: Date,
+    ackOverdue: Boolean,                 // flagged after 48h without acknowledging
+    appealStatus: String,                // 'pending' | 'accepted' | 'denied'
+    appealReason: String,
+    appealProof: String,
+    appealAt: Date,
+    appealMessageId: String,
+    appealReviewedBy: { id: String, username: String },
+    appealReviewReason: String,
+    appealReviewedAt: Date,
+};
+
 const staffSchema = new mongoose.Schema({
     _id: String,
     rank: String,
-    strikes: [{
-        reason: String,
-        date: String,
-        department: String,
-        addedBy: { id: String, username: String },
-        removed: Boolean,
-        removedBy: String,
-        removedReason: String,
-        removedAt: String
-    }],
-    terminations: [{
-        reason: String,
-        date: String,
-        department: String,
-        addedBy: { id: String, username: String },
-        proof: String,
-        removed: Boolean,
-        removedBy: String,
-        removedReason: String,
-        removedAt: String
-    }],
+    warnings: [punishmentFields],
+    strikes: [punishmentFields],
+    terminations: [punishmentFields],
+    demotions: [punishmentFields],
     blacklists: [{
         reason: String,
         date: String,
@@ -75,6 +88,7 @@ const sessionSchema = new mongoose.Schema({
     announcementMessageId: String,
     announcementChannelId: String,
     requestMessageId: String,
+    ownershipAlertedAt: Date,   // nobody accepted the request in time → ownership DM'd (once)
     requestChannelId: String,
     status: String,
     preSessionReminderSent: Boolean,
@@ -126,6 +140,10 @@ const ticketSchema = new mongoose.Schema({
     pingRoleIds: [String],
     logChannelId: String,
     repingTimeout: String,
+    inactivityWarnings: { type: Number, default: 0 }, // 1 = claimer pinged (24h), 2 = leadership pinged (48h)
+    inactivityWarnedAt: Date,
+    ownershipAlertedAt: Date,                          // 72h idle → ownership DM'd (once)
+    waitingRank: mongoose.Schema.Types.Mixed,          // ⏳ { robloxId, robloxUsername, rankId, rankName, byId, byTag, at, messageId }
     createdAt: Date,
     claimedAt: Date,
     closedAt: Date
@@ -381,6 +399,9 @@ const CompletedTrainings = mongoose.model('CompletedTrainings', completedTrainin
 const Ticket = mongoose.model('Ticket', ticketSchema);
 const Review = mongoose.model('Review', reviewSchema);
 const TicketPanel = mongoose.model('TicketPanel', ticketPanelSchema);
+// The hourly "🎫 Tickets needing attention" board (one per server, in its ticket log channel)
+const ticketBoardSchema = new mongoose.Schema({ serverId: { type: String, unique: true }, channelId: String, messageId: String }, { versionKey: false });
+const TicketBoard = mongoose.models.TicketBoard || mongoose.model('TicketBoard', ticketBoardSchema);
 const Birthday = mongoose.model('Birthday', birthdaySchema);
 const Checklist = mongoose.model('Checklist', checklistSchema);
 const Payment = mongoose.model('Payment', paymentSchema);
@@ -551,4 +572,4 @@ const payConfigSchema = new mongoose.Schema({
 });
 const PayConfig = mongoose.models.PayConfig || mongoose.model('PayConfig', payConfigSchema);
 
-module.exports = { connectDB, StaffRecord, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, AppForm, AppSubmission, AppStatusBoard, AppTicketWatch, Giveaway, DeptConfigCache, Resignation, SchedulePost, RobloxLink, SessionReminder, TrainingProgress, AppDMSession, VerifyConfig, VerifyRequest, VerifySetupPing, PaySession, StaffRobloxUsername, PayFollowUp, PayConfig, AppQueueBoard };
+module.exports = { connectDB, StaffRecord, Reminder, Session, LOA, CompletedTrainings, Ticket, Review, TicketPanel, Birthday, Checklist, Payment, MessageLog, WeeklyStats, AppForm, AppSubmission, AppStatusBoard, AppTicketWatch, Giveaway, DeptConfigCache, Resignation, SchedulePost, RobloxLink, SessionReminder, TrainingProgress, AppDMSession, VerifyConfig, VerifyRequest, VerifySetupPing, PaySession, StaffRobloxUsername, PayFollowUp, PayConfig, AppQueueBoard, TicketBoard };

@@ -1,5 +1,7 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { DEPT_CHOICES, checkDeptPermission, getDeptLogChannel } = require('./departments');
+const { StaffRecord } = require('../db');
+const { deliverPunishment, canDiscipline } = require('./strike');
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -30,6 +32,8 @@ module.exports = {
             }
 
             const user = interaction.options.getUser('user');
+            const gate = await canDiscipline(interaction, user);
+            if (!gate.ok) return interaction.editReply({ content: gate.msg });
             const oldRank = interaction.options.getString('old_rank');
             const newRank = interaction.options.getString('new_rank');
             const reason = interaction.options.getString('reason');
@@ -49,7 +53,6 @@ If this demotion is appealable, please open a ticket in the appeals server.
 ***Sincerely,***
 **${interaction.user.username} || ${department}**`;
 
-            try { await user.send({ content: dmMessage }); } catch {}
 
             const embed = new EmbedBuilder()
                 .setTitle('📉 Staff Demoted')
@@ -67,8 +70,20 @@ If this demotion is appealable, please open a ticket in the appeals server.
                 .setFooter({ text: `${department} Department` })
                 .setTimestamp();
 
+            // Save it to their record so it can be acknowledged / appealed
+            let record = await StaffRecord.findById(user.id);
+            if (!record) record = new StaffRecord({ _id: user.id, rank: newRank, strikes: [], terminations: [], blacklists: [], warnings: [], demotions: [] });
+            record.rank = newRank;
+            record.demotions = record.demotions || [];
+            record.demotions.push({ reason, oldRank, newRank, department, date: new Date().toISOString(), addedBy: { id: interaction.user.id, username: interaction.user.username }, removed: false });
+            const entry = record.demotions[record.demotions.length - 1];
             const logChannel = await getDeptLogChannel(client, department);
-            if (logChannel?.isTextBased()) await logChannel.send({ embeds: [embed] });
+            await deliverPunishment(client, {
+                type: 'demotion', target: user, record, entry, embed,
+                dm: dmMessage.replace('\nIf this demotion is appealable, please open a ticket in the appeals server.', ''),
+                appealable: appealable === 'Yes',
+                logChannel: logChannel?.isTextBased() ? logChannel : null,
+            });
 
             await interaction.editReply({ content: `✅ ${user.tag} has been demoted.` });
 

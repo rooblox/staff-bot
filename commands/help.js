@@ -12,7 +12,7 @@ const {
 
 const CATEGORIES = [
     { key: 'discipline', emoji: '⚖️', name: 'Discipline & HR', blurb: 'Strikes, terminations, notes and staff records',
-      cmds: ['staffinfo', 'viewdiscipline', 'strike', 'terminate', 'blacklist', 'removediscipline', 'notes', 'promotion', 'demotion', 'resign', 'escalate', 'incidentreport', 'revertabuse', 'auditalts', 'hrdcheck', 'modcheck'] },
+      cmds: ['staffinfo', 'viewdiscipline', 'warn', 'strike', 'terminate', 'blacklist', 'removediscipline', 'notes', 'promotion', 'demotion', 'resign', 'escalate', 'incidentreport', 'revertabuse', 'auditalts', 'hrdcheck', 'modcheck'] },
     { key: 'roblox', emoji: '🎮', name: 'Roblox Group', blurb: 'Ranking, lookups and account linking',
       cmds: ['changerank', 'grouppromote', 'groupdemote', 'rankterminate', 'lookuproblox', 'linkroblox', 'verify'] },
     { key: 'sessions', emoji: '☕', name: 'Sessions & Shifts', blurb: 'Hosting, recaps and session history',
@@ -42,9 +42,13 @@ const TYPE_NAMES = {
 // ─────────────────────────────────────────────────────────────────────────────
 const SCENARIOS = [
     { cmds: ['strike'],
-      q: 'A Barista was rude to a customer. HR decided it deserves a formal warning that goes on their record. Which command?',
+      q: 'A Barista was rude to a customer again after already being warned. HR decided it deserves a strike on their record. Which command?',
       options: ['/strike', '/notes', '/blacklist', '/escalate'],
       explain: '`/strike` saves a strike to their staff record, DMs them the reason, and posts a 🛑 Staff Strike Issued log. `/notes` is for internal notes with no punishment.' },
+    { cmds: ['warn'],
+      q: 'A staff member was late to their shift for the first time. It should go on their record, but it isn\'t bad enough for a strike. Which command?',
+      options: ['/warn', '/strike', '/terminate', '/escalate'],
+      explain: '`/warn` gives an official warning: it DMs them, logs it and shows in `/viewdiscipline`. After 3 active warnings, leadership gets a 🛑 Strike them button — the bot never strikes on its own.' },
     { cmds: ['notes'],
       q: 'You coached a staff member about their tone. It\'s not a punishment, but HR should know about it later. Which command?',
       options: ['/notes action:Add', '/strike', '/removediscipline', '/remind'],

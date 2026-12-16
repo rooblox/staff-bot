@@ -1,5 +1,6 @@
 const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { StaffRecord } = require('../db');
+const { canDiscipline } = require('./strike');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -14,6 +15,11 @@ module.exports = {
     await interaction.deferReply({ ephemeral: true }).catch(() => {});
 
     const targetUser = interaction.options.getUser('user');
+    // Same rules as giving discipline (Presidential records: ownership only). Anyone can view their own.
+    if (targetUser.id !== interaction.user.id) {
+      const gate = await canDiscipline(interaction, targetUser);
+      if (!gate.ok) return interaction.editReply({ content: gate.msg.replace('discipline', 'view discipline for') });
+    }
     const record = await StaffRecord.findById(targetUser.id);
 
     if (!record) {
@@ -26,14 +32,19 @@ module.exports = {
         const addedBy = entry.addedBy?.username || 'Unknown';
         return {
           name: `${type} #${index + 1} ${status}`,
-          value: `**Reason:** ${entry.reason}\n**Date:** ${entry.date}\n**Added By:** ${addedBy}${entry.removed ? `\n**Removed**` : ''}`
+          value: `**Reason:** ${entry.reason}\n**Date:** ${entry.date}\n**Added By:** ${addedBy}` +
+            (entry.acknowledgedAt ? `\n**Acknowledged:** ✅` : entry.logMessageId ? `\n**Acknowledged:** ❌` : '') +
+            (entry.appealStatus === 'pending' ? `\n**Appeal:** ⏳ Pending` : entry.appealStatus === 'accepted' ? `\n**Appeal:** ✅ Accepted` : entry.appealStatus === 'denied' ? `\n**Appeal:** ❌ Denied` : '') +
+            (entry.removed ? `\n**Removed**${entry.removedReason ? ` — ${entry.removedReason}` : ''}` : '')
         };
       });
     };
 
     const allEntries = [
+      ...buildFields(record.warnings || [], 'Warning'),
       ...buildFields(record.strikes || [], 'Strike'),
       ...buildFields(record.terminations || [], 'Termination'),
+      ...buildFields(record.demotions || [], 'Demotion'),
       ...buildFields(record.blacklists || [], 'Blacklist')
     ];
 

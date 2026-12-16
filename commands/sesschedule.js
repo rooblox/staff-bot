@@ -625,8 +625,11 @@ async function postWeeklyHostSummary(client) {
             }).lean();
             for (const l of loas) {
                 const from = l.approvedAt || l.createdAt;
-                const active = l.status === 'approved' || l.status === 'extended';
-                const to = active ? null : (l.returnedAt || l.returnDateParsed || from);
+                let active = l.status === 'approved' || l.status === 'extended';
+                const parsedReturn = l.returnDateParsed || (l.returnDate && !isNaN(Date.parse(l.returnDate)) ? new Date(l.returnDate) : null);
+                // An LOA still marked "approved" whose return date has passed isn't really active (e.g. never closed)
+                if (active && parsedReturn && new Date(parsedReturn) < new Date()) active = false;
+                const to = active ? null : (l.returnedAt || parsedReturn || from);
                 if (!from || new Date(from) >= weekEndDate) continue;      // started after this week
                 if (to && new Date(to) < weekStartDate) continue;           // ended before this week
                 (loaByUser[l.userId] ||= []).push({ from, to, active, department: l.department, returnDate: l.returnDate });

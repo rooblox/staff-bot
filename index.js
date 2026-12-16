@@ -402,8 +402,211 @@ function scheduleTicketReping(ticket, panel, guild) {
     client.ticketRepingTimeouts.set(ticket.caseId, timeout);
 }
 
-function scheduleTicketInactivity(ticket, guild) {
-    if (client.ticketInactivityTimeouts.has(ticket.caseId)) clearTimeout(client.ticketInactivityTimeouts.get(ticket.caseId));
+// Inactivity is now handled by checkTicketInactivity() every hour (restart-safe).
+// Kept so existing callers don't break.
+function scheduleTicketInactivity() {}
+
+// Last message from a person (not a bot) in a ticket — bot warnings don't count as activity
+async function lastHumanActivity(channel) {
+    const msgs = await channel.messages.fetch({ limit: 25 }).catch(() => null);
+    const human = msgs ? [...msgs.values()].find(m => !m.author.bot) : null;
+    return human ? human.createdTimestamp : (msgs?.last()?.createdTimestamp || channel.createdTimestamp);
+}
+
+// 24h idle → ping whoever claimed it (or the ticket roles if nobody has)
+// 48h idle → ping the ticket roles ONCE, naming who claimed it. After that: only the board.
+async function checkTicketInactivity() {
+    const open = await Ticket.find({ status: { $in: ['open', 'claimed'] } }).catch(() => []);
+    for (const t of open) {
+        try {
+            const channel = await client.channels.fetch(t.channelId).catch(() => null);
+            if (!channel?.isTextBased()) continue;
+            const idleH = (Date.now() - await lastHumanActivity(channel)) / 3600000;
+            const warned = t.inactivityWarnings || 0;
+            if (idleH < 24) { if (warned || t.ownershipAlertedAt) await Ticket.updateOne({ _id: t._id }, { inactivityWarnings: 0, ownershipAlertedAt: null }); continue; }
+            const roles = (t.pingRoleIds?.length ? t.pingRoleIds : (t.pingRoleId ? [t.pingRoleId] : [])).map(id => `<@&${id}>`).join(' ');
+            const wr = t.waitingRank;
+            const fields = [
+                { name: '🔖 Case ID', value: `#${t.caseId}`, inline: true },
+                { name: '📂 Category', value: t.category || '—', inline: true },
+                { name: '👤 Opened By', value: `<@${t.userId}>`, inline: true },
+            ];
+            if (warned === 0) {
+                await channel.send({
+                    content: t.claimedBy ? `<@${t.claimedBy}>` : roles,
+                    embeds: [new EmbedBuilder().setColor(0xF39C12)
+                        .setTitle(wr ? '⏳ Still waiting to be ranked' : '⏰ No activity for 24 hours')
+                        .setDescription(wr
+                            ? `This ticket is waiting for **${wr.robloxUsername}** to be ranked to **${wr.rankName}**. Someone with ranking permission, press **🎮 Rank now** on the waiting message.`
+                            : `${t.claimedBy ? 'You claimed this ticket and it' : 'This ticket'} hasn't had a reply in **24 hours**. Please follow up, or close it if it's done.`)
+                        .addFields(fields).setFooter({ text: 'Kavià Café • Ticket System' }).setTimestamp()],
+                }).catch(() => {});
+                await Ticket.updateOne({ _id: t._id }, { inactivityWarnings: 1, inactivityWarnedAt: new Date() });
+            } else if (warned === 1 && idleH >= 48 && Date.now() - new Date(t.inactivityWarnedAt || 0).getTime() >= 24 * 3600000) {
+                await channel.send({
+                    content: roles || (t.claimedBy ? `<@${t.claimedBy}>` : ''),
+                    embeds: [new EmbedBuilder().setColor(0xE74C3C)
+                        .setTitle('⚠️ Ticket stuck for 48 hours')
+                        .setDescription((t.claimedBy ? `Claimed by <@${t.claimedBy}>, but there` : 'Nobody has claimed this and there') +
+                            ` hasn't been a reply in **${Math.floor(idleH)} hours**.${wr ? `\nIt's waiting for a rank: **${wr.rankName}**.` : ''}\nThis is the last ping — it'll stay on the **Tickets needing attention** board until it's handled.`)
+                        .addFields(fields).setFooter({ text: 'Kavià Café • Ticket System' }).setTimestamp()],
+                }).catch(() => {});
+                await Ticket.updateOne({ _id: t._id }, { inactivityWarnings: 2, inactivityWarnedAt: new Date() });
+            } else if (warned === 2 && idleH >= 72 && !t.ownershipAlertedAt && Date.now() - new Date(t.inactivityWarnedAt || 0).getTime() >= 24 * 3600000) {
+                // Nobody answered after the 24h and 48h pings → tell ownership (once)
+                const guild = client.guilds.cache.get(t.serverId);
+                await dmOwnership({
+                    embeds: [new EmbedBuilder().setColor(0xE74C3C).setTitle('🚨 Ticket ignored for 3 days')
+                        .setDescription(`A ticket in **${guild?.name || 'a Kavià server'}** hasn't had a reply in **${Math.floor(idleH / 24)} days**, even after the 24h and 48h pings.` +
+                            (wr ? `\nIt's waiting for **${wr.robloxUsername}** to be ranked to **${wr.rankName}**.` : ''))
+                        .addFields(
+                            { name: '🔖 Case', value: `#${t.caseId}`, inline: true },
+                            { name: '📂 Category', value: t.category || '—', inline: true },
+                            { name: '👤 Opened By', value: `<@${t.userId}>`, inline: true },
+                            { name: '👮 Claimed By', value: t.claimedBy ? `<@${t.claimedBy}>` : 'Nobody', inline: true },
+                            { name: '📅 Opened', value: `<t:${Math.floor(new Date(t.createdAt).getTime() / 1000)}:R>`, inline: true })
+                        .setFooter({ text: 'Kavià Café • Ticket System' }).setTimestamp()],
+                    components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link)
+                        .setURL(`https://discord.com/channels/${t.serverId}/${t.channelId}`).setLabel('Go to the ticket').setEmoji('🎫'))],
+                });
+                await Ticket.updateOne({ _id: t._id }, { ownershipAlertedAt: new Date() });
+            }
+        } catch (err) { console.error('[ticket inactivity]', t.caseId, err.message); }
+    }
+}
+
+// ── DM ownership ──
+// Who counts as ownership: OWNERSHIP_IDS in Railway (comma-separated user IDs) if set,
+// otherwise everyone with the Ownership role (Staff Team server) or a role called "Ownership"/"Owner",
+// otherwise the main server's owner.
+async function getOwnershipIds() {
+    if (process.env.OWNERSHIP_IDS) return process.env.OWNERSHIP_IDS.split(',').map(s => s.trim()).filter(Boolean);
+    const ids = new Set();
+    for (const gid of [MAIN_GUILD_ID, STAFF_SERVER_ID]) {
+        const g = client.guilds.cache.get(gid) || await client.guilds.fetch(gid).catch(() => null);
+        if (!g) continue;
+        const role = g.roles.cache.get('1373883459948384359') || g.roles.cache.find(r => /^(\W*\s*)?(ownership|owners?)(\s*\W*)?$/i.test(r.name.trim()));
+        if (role) {
+            const members = await g.members.list({ limit: 1000 }).catch(() => null);
+            (members ? [...members.values()] : [...g.members.cache.values()]).filter(m => !m.user.bot && m.roles.cache.has(role.id)).forEach(m => ids.add(m.id));
+        }
+        if (!ids.size && gid === MAIN_GUILD_ID && g.ownerId) ids.add(g.ownerId);
+    }
+    return [...ids];
+}
+async function dmOwnership(payload) {
+    let sent = 0;
+    for (const id of await getOwnershipIds()) {
+        const u = await client.users.fetch(id).catch(() => null);
+        if (u && await u.send(payload).catch(() => null)) sent++;
+    }
+    return sent;
+}
+
+// Session requests nobody accepted: DM ownership 24h after the request,
+// or 1h before the session if it was requested with less notice than that.
+async function checkUnacceptedSessions() {
+    const now = Date.now();
+    const pending = await Session.find({ status: 'pending', ownershipAlertedAt: null, sessionFireAt: { $gt: new Date(now - 2 * 3600000) } }).catch(() => []);
+    for (const s of pending) {
+        try {
+            const created = new Date(s.createdAt || s._id.getTimestamp()).getTime();
+            const fire = new Date(s.sessionFireAt).getTime();
+            const due = Math.min(created + 24 * 3600000, fire - 3600000);
+            if (now < due) continue;
+            const noticeH = Math.max(0, (fire - created) / 3600000);
+            const short = noticeH < 12;
+            const waitedH = (now - created) / 3600000;
+            const link = s.requestMessageId ? `https://discord.com/channels/1434556801096876034/${s.requestChannelId || REQUEST_CHANNEL_ID}/${s.requestMessageId}` : null;
+            const ts = d => `<t:${Math.floor(new Date(d).getTime() / 1000)}:f>`;
+            await dmOwnership({
+                embeds: [new EmbedBuilder().setColor(short ? 0xF39C12 : 0xE74C3C)
+                    .setTitle(fire < now ? '⚠️ Session request expired — nobody accepted it' : '⚠️ Session request not accepted yet')
+                    .setDescription(`Nobody from leadership has accepted <@${s.hostId}>'s session request.` +
+                        (short ? `\n\n🕒 **Short notice:** they only requested it **${noticeH < 1 ? 'under an hour' : `${Math.floor(noticeH)}h`}** before the session (less than 12 hours), so this one's not on leadership — just letting you know.` : ''))
+                    .addFields(
+                        { name: '💼 Host', value: `<@${s.hostId}>`, inline: true },
+                        { name: '🎭 Type', value: s.shiftType || 'Regular Shift', inline: true },
+                        { name: '📅 Session', value: `${ts(s.sessionFireAt)} (<t:${Math.floor(fire / 1000)}:R>)`, inline: false },
+                        { name: '📝 Requested', value: `${ts(created)} · **${Math.floor(noticeH)}h** notice`, inline: true },
+                        { name: '⏳ Waiting', value: `${Math.floor(waitedH)}h with no answer`, inline: true })
+                    .setFooter({ text: 'Kavià Café • Session requests' }).setTimestamp()],
+                components: link ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(link).setLabel('Go to the request').setEmoji('📋'))] : [],
+            });
+            await Session.updateOne({ _id: s._id }, { ownershipAlertedAt: new Date() });
+        } catch (err) { console.error('[session alert]', err.message); }
+    }
+}
+
+// One message per server in its ticket log channel, edited every hour
+async function refreshTicketBoards() {
+    const { TicketBoard } = require('./db');
+    const open = await Ticket.find({ status: { $in: ['open', 'claimed'] } }).catch(() => []);
+    const servers = new Set([...open.map(t => t.serverId), ...(await TicketBoard.find({}).catch(() => [])).map(b => b.serverId)]);
+    for (const serverId of servers) {
+        try {
+            const mine = open.filter(t => t.serverId === serverId);
+            const waiting = [], unclaimed = [], quiet = [];
+            for (const t of mine) {
+                const ch = await client.channels.fetch(t.channelId).catch(() => null);
+                if (!ch) continue;
+                const idleH = (Date.now() - await lastHumanActivity(ch)) / 3600000;
+                const age = h => h >= 48 ? `${Math.floor(h / 24)}d` : `${Math.floor(h)}h`;
+                const line = `<#${t.channelId}> · <@${t.userId}> · quiet ${age(idleH)}`;
+                if (t.waitingRank) waiting.push(`${line} · → **${t.waitingRank.rankName}**`);
+                else if (!t.claimedBy && (Date.now() - new Date(t.createdAt).getTime()) > 12 * 3600000) unclaimed.push(`${line} · open ${age((Date.now() - new Date(t.createdAt).getTime()) / 3600000)}`);
+                else if (t.claimedBy && idleH >= 24) quiet.push(`${line} · claimed by <@${t.claimedBy}>`);
+            }
+            const total = waiting.length + unclaimed.length + quiet.length;
+            const field = (name, arr) => ({ name: `${name} — ${arr.length}`, value: (arr.join('\n') || '—').slice(0, 1024) });
+            const embed = new EmbedBuilder().setTitle('🎫 Tickets needing attention')
+                .setColor(total ? 0xE67E22 : 0x2ECC71)
+                .setDescription(total ? `**${total}** ticket${total === 1 ? '' : 's'} need someone. Click a ticket to jump to it.` : '✅ **All caught up!** No stuck tickets.')
+                .setFooter({ text: 'Updates every hour' }).setTimestamp();
+            if (waiting.length)   embed.addFields(field('⏳ Waiting on rank', waiting));
+            if (unclaimed.length) embed.addFields(field('🙋 Unclaimed over 12h', unclaimed));
+            if (quiet.length)     embed.addFields(field('💤 Claimed but no reply in 24h+', quiet));
+
+            let board = await TicketBoard.findOne({ serverId });
+            const logChannelId = board?.channelId || mine.find(t => t.logChannelId)?.logChannelId || (await TicketPanel.findOne({ serverId }).catch(() => null))?.logChannelId;
+            if (!logChannelId) continue;
+            const ch = await client.channels.fetch(logChannelId).catch(() => null);
+            if (!ch?.isTextBased()) continue;
+            const msg = board?.messageId ? await ch.messages.fetch(board.messageId).catch(() => null) : null;
+            if (msg) await msg.edit({ embeds: [embed] }).catch(() => {});
+            else {
+                const sent = await ch.send({ embeds: [embed] }).catch(() => null);
+                if (sent) await TicketBoard.findOneAndUpdate({ serverId }, { serverId, channelId: ch.id, messageId: sent.id }, { upsert: true });
+            }
+        } catch (err) { console.error('[ticket board]', serverId, err.message); }
+    }
+}
+
+// ⏳ Waiting on Rank — the message posted in the ticket
+function waitingRankMessage(caseId, wr) {
+    return {
+        embeds: [new EmbedBuilder().setColor(0xF1C40F).setTitle('⏳ Waiting to be ranked')
+            .setDescription(`**${wr.robloxUsername}** needs to be ranked to **${wr.rankName}** in the Roblox group.\n\nSomeone with ranking permission: press **🎮 Rank now** and the bot will do it.`)
+            .setFooter({ text: `Marked by ${wr.byTag}` }).setTimestamp()],
+        components: [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`ticket_wrrank_${caseId}`).setLabel(`Rank now → ${wr.rankName}`.slice(0, 80)).setEmoji('🎮').setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId(`ticket_wrcancel_${caseId}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary))],
+    };
+}
+const _waitRankPending = new Map(); // `${caseId}:${staffId}` → { robloxId, robloxUsername }
+async function waitRankPicker(caseId, staffId, rbx) {
+    const { getGroupRanks } = require('./commands/roblox');
+    const ranks = (await getGroupRanks(process.env.ROBLOX_MAIN_GROUP || ROBLOX_GROUP_ID)).sort((a, b) => a.rank - b.rank).slice(0, 25);
+    _waitRankPending.set(`${caseId}:${staffId}`, rbx);
+    return {
+        content: `⏳ What rank should **${rbx.username}** get?`,
+        components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`ticket_wrpick_${caseId}`)
+            .setPlaceholder('Pick the rank they should be given…').addOptions(ranks.map(r => ({ label: r.name.slice(0, 100), value: String(r.id) }))))],
+        flags: 64,
+    };
+}
+
+function _oldScheduleTicketInactivity(ticket, guild) {
     const timeout = setTimeout(async () => {
         try {
             const latestTicket = await Ticket.findById(ticket._id);
@@ -1045,14 +1248,15 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
     const { AppSubmission, AppQueueBoard } = require('./db');
     const ch = await client.channels.fetch(channelId).catch(() => null);
     if (!ch?.isTextBased()) return;
-    const pending = await AppSubmission.find({ logChannelId: channelId, status: 'pending' }).sort({ submittedAt: 1 });
+    const pending = await AppSubmission.find({ logChannelId: channelId, status: { $in: ['pending', 'ticket_sent', 'ticket_opened'] } }).sort({ submittedAt: 1 });
     const board = await AppQueueBoard.findOne({ channelId });
 
     const now = Date.now();
     const byForm = new Map();
     for (const s of pending) {
-        if (!byForm.has(s.formName)) byForm.set(s.formName, []);
-        byForm.get(s.formName).push(s);
+        const key = s.status === 'pending' ? s.formName : '🎫 In a ticket — still needs Pass or Decline';
+        if (!byForm.has(key)) byForm.set(key, []);
+        byForm.get(key).push(s);
     }
     const embed = new EmbedBuilder()
         .setTitle('📋 Application Queue')
@@ -1210,7 +1414,7 @@ const APP_REMINDER_EVERY_MS = 72 * 3600000;
 async function remindStaleApps(client, board) {
     const { AppSubmission, AppForm, AppQueueBoard } = require('./db');
     if (board.lastReminderAt && Date.now() - new Date(board.lastReminderAt).getTime() < APP_REMINDER_EVERY_MS) return false;
-    const stale = await AppSubmission.find({ logChannelId: board.channelId, status: 'pending', submittedAt: { $lt: new Date(Date.now() - 24 * 3600000) } });
+    const stale = await AppSubmission.find({ logChannelId: board.channelId, status: { $in: ['pending', 'ticket_sent', 'ticket_opened'] }, submittedAt: { $lt: new Date(Date.now() - 24 * 3600000) } });
     if (!stale.length) return false;
     const ch = await client.channels.fetch(board.channelId).catch(() => null);
     if (!ch?.isTextBased()) return false;
@@ -1241,7 +1445,11 @@ async function markAppDecided(client, sub, { status, byTag, reason = null }) {
         const title = m.embeds[0].title || '';
         if (i === 0) e.setTitle(`${look.tag} · ${title.replace(/^📋\s*/, '')}`.slice(0, 256));
         if (i === ids.length - 1) e.setFooter({ text: look.footer + (appVotesText(sub) ? ` · ${appVotesText(sub)}` : '') });
-        await m.edit({ content: m.content || null, embeds: [e], components: i === ids.length - 1 ? [] : m.components }).catch(() => {});
+        // Sent to a ticket isn't final — keep Pass / Decline (drop the ticket button)
+        const keep = status === 'ticket_sent'
+            ? m.components.map(r => ActionRowBuilder.from(r)).map(r => r.setComponents(r.components.filter(c => !String(c.data?.custom_id || '').startsWith('app_ticket_')))).filter(r => r.components.length)
+            : [];
+        await m.edit({ content: m.content || null, embeds: [e], components: i === ids.length - 1 ? keep : m.components }).catch(() => {});
     }
     refreshAppQueue(client, sub.logChannelId);
 }
@@ -2035,6 +2243,24 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
     }
 
     if (interaction.isStringSelectMenu()) {
+        // ── ⏳ Waiting on Rank: picked the rank ──
+        if (interaction.customId.startsWith('ticket_wrpick_')) {
+            const caseId = interaction.customId.replace('ticket_wrpick_', '');
+            const rbx = _waitRankPending.get(`${caseId}:${interaction.user.id}`);
+            if (!rbx) return interaction.update({ content: '❌ That expired — press **⏳ Waiting on Rank** again.', components: [] });
+            const rankId = interaction.values[0];
+            const rankName = interaction.component?.options?.find(o => o.value === rankId)?.label || 'that rank';
+            const ticket = await Ticket.findOne({ caseId });
+            if (!ticket) return interaction.update({ content: '❌ Ticket not found.', components: [] });
+            const ch = await client.channels.fetch(ticket.channelId).catch(() => null);
+            const wr = { robloxId: rbx.robloxId, robloxUsername: rbx.username, rankId, rankName, byId: interaction.user.id, byTag: interaction.user.tag, at: new Date() };
+            const sent = ch ? await ch.send(waitingRankMessage(caseId, wr)).catch(() => null) : null;
+            await Ticket.updateOne({ _id: ticket._id }, { waitingRank: { ...wr, messageId: sent?.id || null } });
+            _waitRankPending.delete(`${caseId}:${interaction.user.id}`);
+            refreshTicketBoards();
+            return interaction.update({ content: `✅ Marked as **waiting on rank** (${rbx.username} → **${rankName}**). It's on the Tickets needing attention board until someone ranks them.`, components: [] });
+        }
+
         // ── Rank on accept: picked a rank → confirm first ──
         if (interaction.customId.startsWith('app_rankpick_')) {
             const subId = interaction.customId.replace('app_rankpick_', '');
@@ -2663,6 +2889,70 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
             return;
         }
 
+        // ── ⏳ Waiting on Rank ──
+        if (interaction.customId.startsWith('ticket_waitrank_')) {
+            const caseId = interaction.customId.replace('ticket_waitrank_', '');
+            const ticket = await Ticket.findOne({ caseId });
+            if (!ticket) return interaction.reply({ content: '❌ Ticket not found.', flags: 64 });
+            if (!await hasTicketStaffRole(interaction.user.id, ticket.serverId, ticket.pingRoleId, ticket.pingRoleIds)) return interaction.reply({ content: '❌ Only ticket staff can do this.', flags: 64 });
+            if (ticket.waitingRank) return interaction.reply({ content: `⏳ Already waiting for **${ticket.waitingRank.robloxUsername}** → **${ticket.waitingRank.rankName}**. Use **Cancel** on that message to change it.`, flags: 64 });
+            // Their Roblox account: from the application linked to this ticket, or /linkroblox
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findOne({ ticketChannelId: ticket.channelId, 'roblox.id': { $exists: true } }).sort({ submittedAt: -1 }).catch(() => null);
+            const link = sub ? null : await RobloxLink.findOne({ discordId: ticket.userId }).catch(() => null);
+            const rbx = sub ? { robloxId: String(sub.roblox.id), username: sub.roblox.username } : link ? { robloxId: String(link.robloxUserId), username: link.robloxUsername } : null;
+            if (!rbx) {
+                return interaction.showModal(new ModalBuilder().setCustomId(`ticket_wrmodal_${caseId}`).setTitle('Who needs ranking?').addComponents(
+                    new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('roblox_username').setLabel('Their Roblox username').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(60))));
+            }
+            await interaction.deferReply({ flags: 64 });
+            return interaction.editReply(await waitRankPicker(caseId, interaction.user.id, rbx));
+        }
+        if (interaction.customId.startsWith('ticket_wrrank_')) {
+            const caseId = interaction.customId.replace('ticket_wrrank_', '');
+            await interaction.deferReply({ flags: 64 });
+            const ticket = await Ticket.findOne({ caseId });
+            const wr = ticket?.waitingRank;
+            if (!wr) return interaction.editReply({ content: '❌ This ticket isn\'t waiting on a rank anymore.' });
+            if (!(await canRankInGroup(client, interaction.user.id))) return interaction.editReply({ content: '❌ You don\'t have ranking permission. Someone who does needs to press this.' });
+            const { getUserRankInGroup, setRank } = require('./commands/roblox');
+            const groupId = process.env.ROBLOX_MAIN_GROUP || ROBLOX_GROUP_ID;
+            const current = await getUserRankInGroup(groupId, wr.robloxId);
+            if (!current) return interaction.editReply({ content: `❌ **${wr.robloxUsername}** isn't in the Roblox group. They need to join first.` });
+            const ok = await setRank(groupId, wr.robloxId, wr.rankId);
+            if (!ok) return interaction.editReply({ content: '❌ Ranking failed. Make sure the bot account can rank to that role, or use `/changerank`.' });
+            await Ticket.updateOne({ _id: ticket._id }, { waitingRank: null, inactivityWarnings: 0 });
+            await interaction.message.edit({
+                embeds: [new EmbedBuilder().setColor(0x2ECC71).setTitle('✅ Ranked')
+                    .setDescription(`**${wr.robloxUsername}**: ${current.name} → **${wr.rankName}**\nRanked by ${interaction.user}.\n\nAll done? Close the ticket below.`).setTimestamp()],
+                components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`ticket_close_${caseId}`).setLabel('🔒 Close ticket').setStyle(ButtonStyle.Danger))],
+            }).catch(() => {});
+            try {
+                const logCh = process.env.RANKING_LOG_CHANNEL ? await client.channels.fetch(process.env.RANKING_LOG_CHANNEL).catch(() => null) : null;
+                if (logCh?.isTextBased()) await logCh.send({ embeds: [new EmbedBuilder().setTitle('🎉 Ranked From Ticket').setColor(0x2ECC71)
+                    .addFields(
+                        { name: '🎮 Roblox Username', value: wr.robloxUsername, inline: true },
+                        { name: '👤 Discord User', value: `<@${ticket.userId}>`, inline: true },
+                        { name: '🔖 Ticket', value: `#${caseId}`, inline: true },
+                        { name: '⬅️ Old Rank', value: current.name, inline: true },
+                        { name: '➡️ New Rank', value: wr.rankName, inline: true },
+                        { name: '👮 Actioned By', value: interaction.user.tag, inline: true })
+                    .setFooter({ text: 'Kavià Café • Ranking System' }).setTimestamp()] });
+            } catch {}
+            refreshTicketBoards();
+            return interaction.editReply({ content: `✅ Ranked **${wr.robloxUsername}** to **${wr.rankName}**.` });
+        }
+        if (interaction.customId.startsWith('ticket_wrcancel_')) {
+            const caseId = interaction.customId.replace('ticket_wrcancel_', '');
+            const ticket = await Ticket.findOne({ caseId });
+            if (!ticket) return interaction.reply({ content: '❌ Ticket not found.', flags: 64 });
+            if (!await hasTicketStaffRole(interaction.user.id, ticket.serverId, ticket.pingRoleId, ticket.pingRoleIds)) return interaction.reply({ content: '❌ Only ticket staff can do this.', flags: 64 });
+            await Ticket.updateOne({ _id: ticket._id }, { waitingRank: null });
+            await interaction.update({ embeds: [new EmbedBuilder().setColor(0x95a5a6).setDescription(`⏳ Waiting on rank was cancelled by ${interaction.user}.`)], components: [] });
+            refreshTicketBoards();
+            return;
+        }
+
         if (interaction.customId.startsWith('ticket_claim_')) {
             const caseId = interaction.customId.replace('ticket_claim_', '');
             await interaction.deferUpdate().catch(() => {});
@@ -2680,7 +2970,8 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
                     new ButtonBuilder().setCustomId(`ticket_close_${caseId}`).setLabel('🔒 Close').setStyle(ButtonStyle.Danger),
                     new ButtonBuilder().setCustomId(`ticket_unclaim_${caseId}`).setLabel('↩️ Unclaim').setStyle(ButtonStyle.Secondary),
                     new ButtonBuilder().setCustomId(`ticket_adduser_${caseId}`).setLabel('➕ Add User').setStyle(ButtonStyle.Primary),
-                    new ButtonBuilder().setCustomId(`ticket_closerequest_${caseId}`).setLabel('❓ Closure Request').setStyle(ButtonStyle.Secondary)
+                    new ButtonBuilder().setCustomId(`ticket_closerequest_${caseId}`).setLabel('❓ Closure Request').setStyle(ButtonStyle.Secondary),
+                    new ButtonBuilder().setCustomId(`ticket_waitrank_${caseId}`).setLabel('⏳ Waiting on Rank').setStyle(ButtonStyle.Secondary)
                 )]
             });
 await interaction.channel.send({ embeds: [new EmbedBuilder().setDescription(`**${interaction.user.tag}** has claimed this ticket.\n\nYour matters will now be taken care of. However, be patient if you do not always receive an answer immediately.`).setColor(0xF39C12).setImage('https://cdn.discordapp.com/attachments/620024668673409069/1521630860535660637/HUFV2gAAAAZJREFUAwCEeRnGZn7XQAAAAABJRU5ErkJggg.png?ex=6a4588ab&is=6a44372b&hm=0579e25fa42b0aea856d6f235fed5c322a8960c3583cf5bf48e307ce86196b6b&').setTimestamp()] });
@@ -2703,7 +2994,8 @@ await interaction.channel.send({ embeds: [new EmbedBuilder().setDescription(`**$
                     new ButtonBuilder().setCustomId(`ticket_claim_${caseId}`).setLabel('✋ Claim').setStyle(ButtonStyle.Success),
                     new ButtonBuilder().setCustomId(`ticket_close_${caseId}`).setLabel('🔒 Close').setStyle(ButtonStyle.Danger),
                     new ButtonBuilder().setCustomId(`ticket_adduser_${caseId}`).setLabel('➕ Add User').setStyle(ButtonStyle.Primary),
-                    new ButtonBuilder().setCustomId(`ticket_closerequest_${caseId}`).setLabel('❓ Closure Request').setStyle(ButtonStyle.Secondary)
+                    new ButtonBuilder().setCustomId(`ticket_closerequest_${caseId}`).setLabel('❓ Closure Request').setStyle(ButtonStyle.Secondary),
+                    new ButtonBuilder().setCustomId(`ticket_waitrank_${caseId}`).setLabel('⏳ Waiting on Rank').setStyle(ButtonStyle.Secondary)
                 )]
             });
 await interaction.channel.send({ embeds: [new EmbedBuilder().setDescription(`↩️ **${interaction.user.tag}** has unclaimed this ticket.`).setColor(0x378ADD).setImage('https://cdn.discordapp.com/attachments/620024668673409069/1521630968291790949/tdHrBAAAABklEQVQDAFXb9U9ExQfWAAAAAElFTkSuQmCC.png?ex=6a4588c5&is=6a443745&hm=3ca9f06818ecaa7f948a7cd5fa77e33698a41733ac69785fc5dd0818fb6df659&').setTimestamp()] });
@@ -3171,6 +3463,9 @@ if (interaction.customId.startsWith('dmreply_')) {
             const sessionId = interaction.customId.replace('ses_stillhosting_', '');
             const session = await Session.findById(sessionId);
             if (!session || interaction.user.id !== session.hostId) return interaction.reply({ content: '❌ Only the host can click this button.', flags: 64 });
+            if (['auto_cancelled', 'cancelled'].includes(session.status)) {
+                return interaction.update({ components: [], content: '❌ Too late — this session was already auto-cancelled because it wasn\'t confirmed in time (it counts as a no-show). If you still want to host, request a new session.' }).catch(() => {});
+            }
             await interaction.update({ components: [] });
             await Session.findByIdAndUpdate(sessionId, { hostConfirmed: true });
             try { const logCh = await client.channels.fetch(SESSION_LOG_CHANNEL_ID); if (logCh?.isTextBased()) await logCh.send({ embeds: [new EmbedBuilder()
@@ -4561,6 +4856,9 @@ if (interaction.customId.startsWith('dmreply_')) {
             return;
         }
 
+        // ── Discipline: 🛑 Strike them · ✅ I acknowledge · 📝 Appeal · appeal Accept/Deny ──
+        if (interaction.customId.startsWith('disc_')) { await require('./commands/strike').handleInteraction(interaction); return; }
+
         // ── Link an application to a ticket (asked in DMs at submit, or in a new ticket) ──
         if (interaction.customId.startsWith('applink_')) {
             const [, subId, chId] = interaction.customId.split('_');
@@ -4677,7 +4975,7 @@ if (interaction.customId.startsWith('dmreply_')) {
             const { AppSubmission, AppForm } = require('./db');
             const sub = await AppSubmission.findById(subId);
             if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
-            if (sub.status !== 'pending') return interaction.reply({ content: `❌ Already ${sub.status}.`, flags: 64 });
+            if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
             const form = await AppForm.findById(sub.formId).catch(() => null);
             const { appResult } = require('./commands/appbuilder');
             // Pre-filled with the form's Accepted message + links; staff can edit before sending
@@ -4840,7 +5138,7 @@ if (interaction.customId.startsWith('dmreply_')) {
             const { AppSubmission, AppForm } = require('./db');
             const sub = await AppSubmission.findById(subId);
             if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
-            if (sub.status !== 'pending') return interaction.reply({ content: `❌ Already ${sub.status}.`, flags: 64 });
+            if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
             const form = await AppForm.findById(sub.formId).catch(() => null);
             const { appResult } = require('./commands/appbuilder');
             await interaction.showModal(appResult.buildReviewModal(`app_declinemodal_${subId}`, 'Decline Application', form, 'declined', { withReason: true }));
@@ -5356,7 +5654,8 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                     new ButtonBuilder().setCustomId(`ticket_claim_${caseId}`).setLabel('✋ Claim').setStyle(ButtonStyle.Success),
                     new ButtonBuilder().setCustomId(`ticket_close_${caseId}`).setLabel('🔒 Close').setStyle(ButtonStyle.Danger),
                     new ButtonBuilder().setCustomId(`ticket_adduser_${caseId}`).setLabel('➕ Add User').setStyle(ButtonStyle.Primary),
-                    new ButtonBuilder().setCustomId(`ticket_closerequest_${caseId}`).setLabel('❓ Closure Request').setStyle(ButtonStyle.Secondary)
+                    new ButtonBuilder().setCustomId(`ticket_closerequest_${caseId}`).setLabel('❓ Closure Request').setStyle(ButtonStyle.Secondary),
+                    new ButtonBuilder().setCustomId(`ticket_waitrank_${caseId}`).setLabel('⏳ Waiting on Rank').setStyle(ButtonStyle.Secondary)
                 );
 
                 const welcomeMsg = await ticketChannel.send({ content: `${pingMentions} <@${interaction.user.id}>`, embeds: [welcomeEmbed], components: [ticketButtons] });
@@ -5443,6 +5742,16 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
 
             } catch (err) { console.error('Error creating ticket:', err); try { await interaction.editReply({ content: '❌ Error creating ticket.' }); } catch {} }
             return;
+        }
+
+        if (interaction.customId.startsWith('disc_')) { await require('./commands/strike').handleInteraction(interaction); return; }
+
+        if (interaction.customId.startsWith('ticket_wrmodal_')) {
+            const caseId = interaction.customId.replace('ticket_wrmodal_', '');
+            await interaction.deferReply({ flags: 64 });
+            const u = await lookupRobloxUser(interaction.fields.getTextInputValue('roblox_username'));
+            if (!u || u.error) return interaction.editReply({ content: u?.error ? '❌ Roblox didn\'t respond — try again in a minute.' : '❌ No Roblox account with that username. Check the spelling and press **⏳ Waiting on Rank** again.' });
+            return interaction.editReply(await waitRankPicker(caseId, interaction.user.id, { robloxId: String(u.id), username: u.username }));
         }
 
         if (interaction.customId.startsWith('ticket_closemodal_')) {
@@ -6410,6 +6719,15 @@ client.once('clientReady', async () => {
     };
     refreshAllAppQueues();
     setInterval(refreshAllAppQueues, 30 * 60 * 1000);
+
+    // Tickets: inactivity pings + "needing attention" board, every hour (restart-safe)
+    const ticketSweep = async () => { await require('./commands/strike').checkUnacknowledged(client).catch(err => console.error('[discipline ack]', err.message)); await checkTicketInactivity().catch(err => console.error('[ticket sweep]', err.message)); await refreshTicketBoards().catch(err => console.error('[ticket board]', err.message)); };
+    setTimeout(ticketSweep, 60 * 1000);
+    setInterval(ticketSweep, 60 * 60 * 1000);
+
+    // Session requests nobody accepted → DM ownership (checked every 10 minutes)
+    setTimeout(() => checkUnacceptedSessions().catch(() => {}), 90 * 1000);
+    setInterval(() => checkUnacceptedSessions().catch(err => console.error('[session alert]', err.message)), 10 * 60 * 1000);
     setInterval(checkAppAutoClose, 60 * 1000);
 
     // Session schedule reminders (24h / 12h / 10min DM reminders for claimed slots)

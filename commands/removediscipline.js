@@ -1,10 +1,11 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { StaffRecord } = require('../db');
+const { canDiscipline, sendDisciplineLog } = require('./strike');
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('removediscipline')
-    .setDescription('Remove a strike, termination, or blacklist entry from a staff member')
+    .setDescription('Remove a warning, strike, termination, or blacklist entry from a staff member')
     .addUserOption(option =>
       option.setName('user')
         .setDescription('Staff member')
@@ -14,6 +15,7 @@ module.exports = {
         .setDescription('Type of discipline to remove')
         .setRequired(true)
         .addChoices(
+          { name: 'Warning', value: 'warning' },
           { name: 'Strike', value: 'strike' },
           { name: 'Termination', value: 'termination' },
           { name: 'Blacklist', value: 'blacklist' }
@@ -24,7 +26,7 @@ module.exports = {
         .setRequired(true))
     .addIntegerOption(option =>
       option.setName('number')
-        .setDescription('Strike number (required if removing a strike)')
+        .setDescription('Warning / strike number (required if removing one of those)')
         .setRequired(false)),
 
   async execute(interaction) {
@@ -37,12 +39,26 @@ module.exports = {
       const number = interaction.options.getInteger('number');
       const reason = interaction.options.getString('reason');
 
+      const gate = await canDiscipline(interaction, user);
+      if (!gate.ok) return interaction.editReply({ content: gate.msg });
+
       const record = await StaffRecord.findById(user.id);
       if (!record) {
         return interaction.editReply({ content: '❌ This user has no discipline records.' });
       }
 
-      if (type === 'strike') {
+      if (type === 'warning') {
+        const activeWarnings = (record.warnings || []).filter(w => !w.removed);
+        if (!number || number < 1 || number > activeWarnings.length) {
+          return interaction.editReply({ content: `❌ Invalid warning number. They have **${activeWarnings.length}** active warning${activeWarnings.length === 1 ? '' : 's'}.` });
+        }
+        const w = activeWarnings[number - 1];
+        w.removed = true;
+        w.removedBy = interaction.user.id;
+        w.removedReason = reason;
+        w.removedAt = new Date().toISOString();
+
+      } else if (type === 'strike') {
         const activeStrikes = record.strikes.filter(s => !s.removed);
         if (!number || number < 1 || number > activeStrikes.length) {
           return interaction.editReply({ content: '❌ Invalid strike number.' });
@@ -88,8 +104,7 @@ module.exports = {
         .setFooter({ text: 'Human Resources Department' })
         .setTimestamp();
 
-      const logChannel = await interaction.client.channels.fetch(logChannelID);
-      if (logChannel?.isTextBased()) await logChannel.send({ embeds: [embed] });
+      await sendDisciplineLog(interaction.client, gate.presidential, { embeds: [embed] });
 
       await interaction.editReply({ content: `✅ Successfully removed ${type} record from ${user.tag}.` });
 
