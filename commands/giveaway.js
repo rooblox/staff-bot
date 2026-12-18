@@ -57,6 +57,7 @@ async function endGiveaway(client, giveawayId) {
             .setTitle('🎉 Giveaway Ended')
             .setDescription(`**Prize:** ${config.prize}\n\nNo one qualified for this giveaway.${config.requiredMessages > 0 ? ` (Required ${config.requiredMessages} messages)` : ''}`)
             .setColor(0xff0000)
+            .setFooter({ text: `Giveaway ID: ${giveawayId}` })
             .setTimestamp();
     } else {
         const winnerMentions = winners.map(id => `<@${id}>`).join(', ');
@@ -69,6 +70,7 @@ async function endGiveaway(client, giveawayId) {
                 { name: 'Selection', value: config.weighted ? 'Weighted (by messages)' : 'Random', inline: true }
             )
             .setColor(0x57f287)
+            .setFooter({ text: `Giveaway ID: ${giveawayId} · reroll with /giveaway reroll` })
             .setTimestamp();
         if (config.description) resultEmbed.addFields({ name: 'Description', value: config.description });
     }
@@ -223,7 +225,7 @@ module.exports = {
         .addSubcommand(sub => sub
             .setName('reroll')
             .setDescription('Reroll winners for an ended giveaway')
-            .addStringOption(opt => opt.setName('giveaway_id').setDescription('Giveaway ID (shown in the footer of the giveaway message)').setRequired(true))
+            .addStringOption(opt => opt.setName('giveaway_id').setDescription('Leave blank = latest giveaway in this channel. Or paste the ID / message link').setRequired(false))
             .addIntegerOption(opt => opt.setName('winners').setDescription('How many new winners to pick? (defaults to original count)').setMinValue(1).setMaxValue(20))
         ),
 
@@ -320,8 +322,23 @@ module.exports = {
         }
 
         if (sub === 'reroll') {
-            const giveawayId = interaction.options.getString('giveaway_id').trim();
-            const newCount   = interaction.options.getInteger('winners');
+            const newCount = interaction.options.getInteger('winners');
+            // Blank → the latest ended giveaway in this channel. Also accepts the giveaway's message link or message ID.
+            let giveawayId = (interaction.options.getString('giveaway_id') || '').trim();
+            try {
+                const { Giveaway } = require('../db');
+                const msgId = giveawayId.match(/(\d{17,20})\/?$/)?.[1];
+                if (!giveawayId) {
+                    const doc = await Giveaway.findOne({ status: 'ended', 'config.channelId': interaction.channelId }).sort({ endedAt: -1, endAt: -1 });
+                    if (doc) giveawayId = doc.giveawayId;
+                } else if (msgId) {
+                    const doc = await Giveaway.findOne({ 'config.messageId': msgId });
+                    if (doc) giveawayId = doc.giveawayId;
+                }
+            } catch (err) { console.error('[giveaway] reroll lookup error:', err); }
+            if (!giveawayId) {
+                return interaction.reply({ content: '❌ No ended giveaway found in this channel. Run this in the channel the giveaway was in, or paste its message link.', flags: 64 });
+            }
 
             const active = activeGiveaways.get(giveawayId);
             if (active && !active.ended) {
@@ -349,7 +366,7 @@ module.exports = {
 
             if (!ended) {
                 return interaction.reply({
-                    content: `❌ Giveaway \`${giveawayId}\` not found.\n\nThe ID is in the footer of the original giveaway message.`,
+                    content: `❌ Giveaway \`${giveawayId}\` not found.\n\nTry running \`/giveaway reroll\` with no ID in the channel the giveaway was in, or paste the giveaway message's link.`,
                     flags: 64
                 });
             }
