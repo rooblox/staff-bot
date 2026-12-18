@@ -210,6 +210,19 @@ async function sendStep(interaction, session, isDeferred = false) {
             new ButtonBuilder().setCustomId(`vsetup_skipranks_${interaction.user.id}`).setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary)
         )];
 
+    } else if (step === 'pick_rank_approvers') {
+        const cats = session.rankCategories || [];
+        const todo = cats.map((c, i) => ({ c, i })).filter(x => !x.c.approverRoleId).slice(0, 4);
+        const done = cats.filter(c => c.approverRoleId).map(c => `• **${c.name}** → approved by <@&${c.approverRoleId}>`).join('\n');
+        embed = stepEmbed('Department Approvers', 'Who should approve each department? Their request pings **only that role**, and only that role (or anyone ranked above it) can approve it.\n\nPick a role for each, or press **Done** — departments without one use the general approver/notify role.' +
+            (done ? `\n\n**Set so far:**\n${done}` : ''));
+        components = [
+            ...todo.map(({ c, i }) => new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
+                .setCustomId(`vsel_rankapprover${i}_${interaction.user.id}`).setPlaceholder(`Who approves ${c.name}?`.slice(0, 150)).setMinValues(1).setMaxValues(1))),
+            new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vsetup_approversdone_${interaction.user.id}`)
+                .setLabel(todo.length ? 'Done (skip the rest)' : '✅ Done').setStyle(todo.length ? ButtonStyle.Secondary : ButtonStyle.Success)),
+        ];
+
     } else if (step === 'pick_notify_role') {
         embed = stepEmbed('Optional: Notify Role', 'Should a role be pinged when someone verifies or submits a request? Pick it from the list, or skip.');
         components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_notify_${interaction.user.id}`).setPlaceholder('Pick a role to ping…').setMinValues(1).setMaxValues(1)), new ActionRowBuilder().addComponents(
@@ -438,11 +451,13 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
         new ButtonBuilder().setCustomId(`verify_deny_${req._id}`).setLabel('❌ Deny').setStyle(ButtonStyle.Danger)
     );
 
-    // Ping: approver role + optional notify role
-    const pings = [
+    // Ping: that department's approver if it has one, otherwise the general approver + notify role
+    const deptApprover = rankRoleId ? config.rankCategories?.find(c => c.roleId === rankRoleId)?.approverRoleId : null;
+    const pings = deptApprover ? `<@&${deptApprover}>` : [
         config.approvalRoleId ? `<@&${config.approvalRoleId}>` : '',
         config.notifyRoleId && config.notifyRoleId !== config.approvalRoleId ? `<@&${config.notifyRoleId}>` : ''
     ].filter(Boolean).join(' ');
+    if (deptApprover) embed.addFields({ name: '👥 Approved by', value: `<@&${deptApprover}> (or anyone ranked above)` });
     await reviewCh.send({ content: pings || undefined, embeds: [embed], components: [row] });
 
     // Acknowledge to user
@@ -460,7 +475,13 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
 async function ensureReviewChannel(client, config) {
     if (config.reviewChannelId) {
         const ch = await client.channels.fetch(config.reviewChannelId).catch(() => null);
-        if (ch) return ch;
+        if (ch) {
+            // Make sure every department's approvers can see it (added later = no access yet)
+            for (const rid of (config.rankCategories || []).map(c => c.approverRoleId).filter(Boolean)) {
+                if (!ch.permissionOverwrites?.cache.has(rid)) await ch.permissionOverwrites.edit(rid, { ViewChannel: true, SendMessages: true }).catch(() => {});
+            }
+            return ch;
+        }
     }
     const guild = client.guilds.cache.get(config.guildId) || await client.guilds.fetch(config.guildId).catch(() => null);
     if (!guild) return null;
@@ -469,7 +490,7 @@ async function ensureReviewChannel(client, config) {
         { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
         { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks] },
     ];
-    for (const rid of [config.approvalRoleId, config.notifyRoleId]) {
+    for (const rid of [config.approvalRoleId, config.notifyRoleId, ...(config.rankCategories || []).map(c => c.approverRoleId)]) {
         if (rid && guild.roles.cache.has(rid) && !overwrites.some(o => o.id === rid)) overwrites.push({ id: rid, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] });
     }
     const ch = await guild.channels.create({
@@ -714,6 +735,13 @@ async function handleVerificationInteraction(interaction, client) {
             session.rankCategories = session.rankCategories.slice(0, 25);
             session.step = 'pick_rank_categories';
             note = `✅ Ranks: ${session.rankCategories.map(c => c.name).join(', ')}`;
+        } else if (what.startsWith('rankapprover')) {
+            const i = Number(what.replace('rankapprover', ''));
+            const cat = session.rankCategories?.[i];
+            if (cat) cat.approverRoleId = v[0];
+            const left = (session.rankCategories || []).filter(c => !c.approverRoleId).length;
+            session.step = left ? 'pick_rank_approvers' : 'pick_notify_role';
+            note = `✅ **${cat?.name}** requests → <@&${v[0]}>${left ? '' : '\nAll departments have approvers!'}`;
         } else if (what === 'notify') {
             session.notifyRoleId = v[0];
             session.step = 'pick_embed_desc';
@@ -819,7 +847,7 @@ async function handleVerificationInteraction(interaction, client) {
     if (id === `vsetup_rankdone_${userId}` || id === `vsetup_skipranks_${userId}`) {
         if (!session) return;
         if (id === `vsetup_skipranks_${userId}`) session.rankCategories = [];
-        session.step = 'pick_notify_role';
+        session.step = session.rankCategories?.length ? 'pick_rank_approvers' : 'pick_notify_role';
         pendingSetups.set(userId, session);
         return sendStep(interaction, session);
     }
@@ -832,6 +860,13 @@ async function handleVerificationInteraction(interaction, client) {
                 .setPlaceholder('123456789012345678 or @RoleName').setRequired(true)
         ));
         return interaction.showModal(modal);
+    }
+
+    if (id === `vsetup_approversdone_${userId}`) {
+        if (!session) return;
+        session.step = 'pick_notify_role';
+        pendingSetups.set(userId, session);
+        return sendStep(interaction, session);
     }
 
     if (id === `vsetup_skipnotify_${userId}`) {
@@ -1084,8 +1119,14 @@ async function handleVerificationInteraction(interaction, client) {
         const config = await VerifyConfig.findOne({ guildId: req.guildId });
         if (!config) return interaction.followUp({ content: '❌ Verify config not found.', flags: 64 });
 
-        // Check approver role
-        if (config.approvalRoleId && !interaction.member.roles.cache.has(config.approvalRoleId) && !interaction.member.permissions.has(PermissionFlagsBits.ManageGuild)) {
+        // Check approver: the department's approver role (or anyone ranked above it), else the general approver role
+        const deptApprover = req.rankRoleId ? config.rankCategories?.find(c => c.roleId === req.rankRoleId)?.approverRoleId : null;
+        const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.ManageGuild);
+        if (deptApprover && !isAdmin) {
+            const r = interaction.guild.roles.cache.get(deptApprover);
+            const ok = interaction.member.roles.cache.has(deptApprover) || (r && interaction.member.roles.highest.position > r.position);
+            if (!ok) return interaction.followUp({ content: `❌ Only <@&${deptApprover}> (or someone ranked above) can handle **${req.rankName}** requests.`, flags: 64 });
+        } else if (!deptApprover && config.approvalRoleId && !interaction.member.roles.cache.has(config.approvalRoleId) && !isAdmin) {
             return interaction.followUp({ content: '❌ You don\'t have permission to handle verification requests.', flags: 64 });
         }
 

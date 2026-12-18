@@ -498,7 +498,7 @@ const verifyConfigSchema = new mongoose.Schema({
     formatStrict:    { type: Boolean, default: false },
     formatFields:    [String],
     // rank categories (optional)
-    rankCategories:  [{ name: String, roleId: String }],
+    rankCategories:  [{ name: String, roleId: String, approverRoleId: String }], // approverRoleId: that department's leads approve it
     // notify role pinged in review channel when someone verifies (optional)
     notifyRoleId:    String,
     updatedAt:       Date
