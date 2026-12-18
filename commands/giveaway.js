@@ -322,6 +322,8 @@ module.exports = {
         }
 
         if (sub === 'reroll') {
+            // index.js already defers /giveaway reroll (private), so answer with editReply
+            const respond = p => (interaction.deferred || interaction.replied) ? interaction.editReply({ content: p.content ?? null, embeds: p.embeds ?? [] }) : interaction.reply(p);
             const newCount = interaction.options.getInteger('winners');
             // Blank → the latest ended giveaway in this channel. Also accepts the giveaway's message link or message ID.
             let giveawayId = (interaction.options.getString('giveaway_id') || '').trim();
@@ -337,12 +339,12 @@ module.exports = {
                 }
             } catch (err) { console.error('[giveaway] reroll lookup error:', err); }
             if (!giveawayId) {
-                return interaction.reply({ content: '❌ No ended giveaway found in this channel. Run this in the channel the giveaway was in, or paste its message link.', flags: 64 });
+                return respond({ content: '❌ No ended giveaway found in this channel. Run this in the channel the giveaway was in, or paste its message link.', flags: 64 });
             }
 
             const active = activeGiveaways.get(giveawayId);
             if (active && !active.ended) {
-                return interaction.reply({ content: `⚠️ That giveaway is still running! End it first.`, flags: 64 });
+                return respond({ content: `⚠️ That giveaway is still running! End it first.`, flags: 64 });
             }
 
             // Check in-memory first, then DB
@@ -365,7 +367,7 @@ module.exports = {
             }
 
             if (!ended) {
-                return interaction.reply({
+                return respond({
                     content: `❌ Giveaway \`${giveawayId}\` not found.\n\nTry running \`/giveaway reroll\` with no ID in the channel the giveaway was in, or paste the giveaway message's link.`,
                     flags: 64
                 });
@@ -376,7 +378,7 @@ module.exports = {
             const winners = pickWinners(qualified, count, config.weighted);
 
             if (winners.length === 0) {
-                return interaction.reply({ content: `❌ No eligible participants to reroll from.`, flags: 64 });
+                return respond({ content: `❌ No eligible participants to reroll from.`, flags: 64 });
             }
 
             const winnerMentions = winners.map(id => `<@${id}>`).join(', ');
@@ -401,7 +403,9 @@ module.exports = {
                 console.error('[giveaway] DB reroll save error:', err);
             }
 
-            await interaction.reply({ embeds: [embed] });
+            // Announce publicly in the channel, confirm privately to whoever rerolled
+            await interaction.channel?.send({ embeds: [embed] }).catch(() => {});
+            await respond({ content: `✅ Rerolled! New winner${winners.length > 1 ? 's' : ''}: ${winnerMentions}`, flags: 64 });
 
             for (const winnerId of winners) {
                 const user = await interaction.client.users.fetch(winnerId).catch(() => null);
