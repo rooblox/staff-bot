@@ -1383,6 +1383,7 @@ async function completeSetup(dmChannel, userId, session, client) {
             .setFooter({ text: 'Use /appbuilder open to post the Apply button' });
         await dmChannel.send({ embeds: [embed] });
         // Last (optional) step: Accepted / Declined / Pending messages + links
+        mpMainView._client = client;
         const panel = mpMainView(form, '📨 **Last step (optional):** set the messages applicants get when they\'re accepted, declined, or when they apply. Skip it to use the defaults — you can change them anytime with `/appbuilder messages`.');
         await dmChannel.send(panel).catch(() => {});
     } catch (err) {
@@ -1833,6 +1834,7 @@ module.exports = {
             const search = interaction.options.getString('form_search');
             const form   = await AppForm.findOne({ name: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } });
             if (!form) return interaction.reply({ content: `❌ No form found matching **${search}**.`, flags: 64 });
+            mpMainView._client = interaction.client;
             return interaction.reply({ ...mpMainView(form), flags: 64 });
         }
 
@@ -2183,8 +2185,36 @@ function getResultTemplate(form, type) {
         // smartFixTemplate is safe to run again, and upgrades messages saved before newer fixes
         text:  saved.text && saved.text.trim() ? smartFixTemplate(saved.text, type).text : DEFAULT_RESULT_TEXT[type],
         links: Array.isArray(saved.links) ? saved.links : [],
+        inviteGuilds: Array.isArray(saved.inviteGuilds) ? saved.inviteGuilds : [],
         custom: !!(saved.text && saved.text.trim()),
     };
+}
+
+// ── Server invites made fresh on Accept ──
+// Single-use, 7-day invites for each picked server the applicant isn't already in.
+const inviteChannelScore = c => /verif|welcome|rules|start/i.test(c.name) ? 2 : /general|chat|info/i.test(c.name) ? 1 : 0;
+async function makeServerInvites(client, guildIds, userId, why) {
+    const { PermissionFlagsBits, ChannelType } = require('discord.js');
+    const out = [];
+    for (const gid of guildIds || []) {
+        try {
+            const g = client.guilds.cache.get(gid) || await client.guilds.fetch(gid).catch(() => null);
+            if (!g) continue;
+            if (userId && await g.members.fetch(userId).catch(() => null)) continue; // already in it
+            const me = g.members.me || await g.members.fetchMe().catch(() => null);
+            const can = c => c && c.type === ChannelType.GuildText && me && c.permissionsFor(me)?.has(PermissionFlagsBits.CreateInstantInvite);
+            const channels = [...(await g.channels.fetch().catch(() => g.channels.cache)).values()].filter(can)
+                .sort((a, b) => (inviteChannelScore(b) - inviteChannelScore(a)) || a.rawPosition - b.rawPosition);
+            const ch = [g.rulesChannel, g.systemChannel].find(can) || channels[0];
+            if (!ch) { console.warn(`[invites] No channel I can make an invite in: ${g.name}`); continue; }
+            const inv = await ch.createInvite({ maxAge: 7 * 24 * 3600, maxUses: 1, unique: true, reason: why }).catch(err => { console.warn(`[invites] ${g.name}: ${err.message}`); return null; });
+            if (inv) out.push({ label: `Join ${g.name}`.slice(0, 80), url: inv.url, guildId: g.id });
+        } catch (err) { console.warn('[invites]', gid, err.message); }
+    }
+    return out;
+}
+function serverNames(client, ids) {
+    return (ids || []).map(id => client?.guilds.cache.get(id)?.name || 'Unknown server');
 }
 
 function renderResultText(text, vars) {
@@ -2444,6 +2474,11 @@ async function findApplicantTicketChannel(client, userId, form, sub = null) {
 // Posts in their ticket (pinging them) or falls back to DM.
 // Returns { where: 'ticket'|'dm'|'none', channelId? }
 async function deliverAppResult(client, { type, form, userId, text, links, vars, dmFallback = true, sub = null }) {
+    const inviteGuilds = getResultTemplate(form, type).inviteGuilds;
+    if (inviteGuilds.length) {
+        const invites = await makeServerInvites(client, inviteGuilds, userId, `Accepted application: ${form?.name || 'application'}`);
+        links = [...(links || []), ...invites].slice(0, 10);
+    }
     const payload = buildResultPayload(type, text, links, { ...vars, client });
     const ticket = await findApplicantTicketChannel(client, userId, form, sub);
     if (ticket) {
@@ -2517,7 +2552,7 @@ async function handleResultTemplateModal(interaction) {
     await interaction.deferReply({ flags: 64 });
     await improveLinkLabels(interaction.client, links);
     const reset = !text || text === DEFAULT_RESULT_TEXT[type];
-    await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}`]: { text: reset ? '' : text, links } } });
+    await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${type}.text`]: reset ? '' : text, [`resultMessages.${type}.links`]: links } });
 
     const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', groupName: 'Example Group', ...staffVars(interaction), client: interaction.client };
     if (!vars.staffRank) vars.staffRank = 'Your Rank';
@@ -2640,7 +2675,7 @@ async function handleCtxComponent(interaction) {
         const form = await AppForm.findById(session.formId).catch(() => null);
         if (!form) return interaction.update({ content: '❌ That form no longer exists.', embeds: [], components: [] });
         const { text } = smartFixTemplate(session.text, session.type);
-        await AppForm.updateOne({ _id: session.formId }, { $set: { [`resultMessages.${session.type}`]: { text, links: session.links } } });
+        await AppForm.updateOne({ _id: session.formId }, { $set: { [`resultMessages.${session.type}.text`]: text, [`resultMessages.${session.type}.links`]: session.links } });
         ctxSessions.delete(ownerId);
         const view = ctxView(session, session.forms, interaction);
         return interaction.update({
@@ -2683,8 +2718,13 @@ function mpMainView(form, note) {
             value: `${snippet}\n🔗 ${links.length ? links.map(l => `[${l.label}](${l.url})`).join(' • ').slice(0, 700) : 'No links'}\n-# Sent ${t.when}`.slice(0, 1024),
         });
     }
+    const inv = form.resultMessages?.accepted?.inviteGuilds || [];
+    embed.addFields({ name: '🏠 Server invites — sent with Accepted',
+        value: (inv.length ? serverNames(mpMainView._client, inv).map(n => `• ${n}`).join('\n') : '*None picked*') +
+            '\n-# The bot makes a fresh one-time invite for each server (good for 7 days) and skips servers they\'re already in.' });
     embed.setFooter({ text: 'Run /appbuilder messages again anytime to change these.' });
     const id = String(form._id);
+    const guilds = [...(mpMainView._client?.guilds.cache.values() || [])].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 25);
     const has = k => !!form.resultMessages?.[k]?.text?.trim();
     return {
         content: note || '',
@@ -2701,6 +2741,10 @@ function mpMainView(form, note) {
             new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
                 .setCustomId(`abmp_preview_${id}`).setPlaceholder('👁️ Preview what the applicant sees…')
                 .addOptions(MP_TYPES.map(t => ({ label: `Preview ${t.name}`, value: t.key, emoji: t.emoji })))),
+            ...(guilds.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+                .setCustomId(`abmp_servers_${id}`).setPlaceholder('🏠 Pick servers to invite them to when Accepted…')
+                .setMinValues(0).setMaxValues(guilds.length)
+                .addOptions(guilds.map(g => ({ label: g.name.slice(0, 100), value: g.id, emoji: '🏠', default: inv.includes(g.id) }))))] : []),
             new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId(`abmp_done_${id}`).setLabel('✅ Done').setStyle(ButtonStyle.Secondary)),
         ],
@@ -2755,6 +2799,7 @@ function mpLinkModal(form, type, idx) {
 }
 
 async function handleMessagesPanel(interaction) {
+    mpMainView._client = interaction.client;
     const { AppForm } = require('../db');
     const [, action, formId, type, rawIdx] = interaction.customId.split('_');
     const form = await AppForm.findById(formId).catch(() => null);
@@ -2766,13 +2811,21 @@ async function handleMessagesPanel(interaction) {
         await AppForm.updateOne({ _id: formId }, { $set: { [`resultMessages.${t}`]: data } });
         form.resultMessages = { ...(form.resultMessages || {}), [t]: data };
     };
-    const current = t => ({ text: form.resultMessages?.[t]?.text || '', links: [...(form.resultMessages?.[t]?.links || [])] });
+    const current = t => ({ text: form.resultMessages?.[t]?.text || '', links: [...(form.resultMessages?.[t]?.links || [])], inviteGuilds: [...(form.resultMessages?.[t]?.inviteGuilds || [])] });
 
     switch (action) {
         case 'msg':     return interaction.showModal(mpTextModal(form, type));
         case 'back':    return interaction.update(mpMainView(form));
         case 'done':    return interaction.update({ content: '👍 All saved! Run `/appbuilder messages` again anytime to make changes.', embeds: [], components: [] });
         case 'links':   return interaction.update(mpLinksView(form, interaction.values[0]));
+        case 'servers': {
+            const c = { ...(form.resultMessages?.accepted || {}), inviteGuilds: interaction.values };
+            await save('accepted', c);
+            const names = serverNames(interaction.client, interaction.values);
+            return interaction.update(mpMainView(form, names.length
+                ? `✅ When someone is **Accepted**, they'll get invites to: **${names.join('**, **')}**.`
+                : '✅ No server invites will be sent.'));
+        }
         case 'pick':    return interaction.update(mpLinksView(form, type, Number(interaction.values[0])));
         case 'addlink': return interaction.showModal(mpLinkModal(form, type, null));
         case 'editlink':return interaction.showModal(mpLinkModal(form, type, Number(rawIdx)));
@@ -2787,13 +2840,16 @@ async function handleMessagesPanel(interaction) {
             const vars = { userId: interaction.user.id, username: interaction.user.username, form: form.name, reason: 'Your answers were too short.', groupName: 'Example Group', ...staffVars(interaction), client: interaction.client };
             if (!vars.staffRank) vars.staffRank = 'Your Rank';
             await interaction.update(mpMainView(form)); // reset the dropdown
-            return interaction.followUp({ content: `👁️ **${mpType(t).name}** preview — you appear as the applicant, and the reason is an example:`, ...buildResultPayload(t, tpl.text, tpl.links, vars), flags: 64 });
+            const fakeInv = serverNames(interaction.client, tpl.inviteGuilds).map(n => ({ label: `Join ${n}`.slice(0, 80), url: 'https://discord.com' }));
+            return interaction.followUp({ content: `👁️ **${mpType(t).name}** preview — you appear as the applicant, and the reason is an example:` +
+                (fakeInv.length ? '\n-# The Join buttons get real one-time invites when it\'s sent for real.' : ''),
+                ...buildResultPayload(t, tpl.text, [...tpl.links, ...fakeInv].slice(0, 10), vars), flags: 64 });
         }
         case 'textmodal': {
             const raw = interaction.fields.getTextInputValue('text').trim();
             const { text, changes } = raw ? smartFixTemplate(raw, type) : { text: '', changes: [] };
             const reset = !text || text === DEFAULT_RESULT_TEXT[type];
-            await save(type, { text: reset ? '' : text, links: current(type).links });
+            await save(type, { ...current(type), text: reset ? '' : text });
             return interaction.update(mpMainView(form,
                 `✅ **${mpType(type).name}** message ${reset ? 'reset to the default' : 'saved'}.` +
                 (changes.length ? `\n🪄 I tidied it up for you: ${changes.join(', ')}.` : '') +
