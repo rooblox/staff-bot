@@ -19,6 +19,8 @@ const {
     ButtonStyle,
     ActionRowBuilder,
     StringSelectMenuBuilder,
+    RoleSelectMenuBuilder,
+    ChannelSelectMenuBuilder,
     ModalBuilder,
     TextInputBuilder,
     TextInputStyle,
@@ -161,16 +163,12 @@ async function sendStep(interaction, session, isDeferred = false) {
         )];
 
     } else if (step === 'pick_roles') {
-        embed = stepEmbed('Step 2: Roles to Assign', 'Which role(s) should be given to verified members?\n\nType the role IDs separated by commas in the box below, or use the button to enter them.');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_enterroles_${interaction.user.id}`).setLabel('Enter Roles').setStyle(ButtonStyle.Primary)
-        )];
+        embed = stepEmbed('Step 2: Roles to Assign', 'Which role(s) should verified members get?\n\n**Pick them from the list** — you can search by typing, and pick more than one.');
+        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_roles_${interaction.user.id}`).setPlaceholder('Pick the role(s) to give…').setMinValues(1).setMaxValues(10))];
 
     } else if (step === 'pick_channel') {
-        embed = stepEmbed('Step 3: Verify Channel', 'Which channel should the verification embed be posted in?');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_enterchannel_${interaction.user.id}`).setLabel('Enter Channel ID').setStyle(ButtonStyle.Primary)
-        )];
+        embed = stepEmbed('Step 3: Verify Channel', 'Which channel should the verification panel be posted in? Pick it from the list.');
+        components = [new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId(`vsel_channel_${interaction.user.id}`).setPlaceholder('Pick the verify channel…').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))];
 
     } else if (step === 'pick_format_strictness') {
         embed = stepEmbed('Step 3b: Format Strictness', 'Should the bot be strict about the format, or accept any message in the channel?\n\n**Strict** — only messages matching the required fields are accepted.\n**Any message** — any message in the channel counts as a verification attempt.');
@@ -192,36 +190,29 @@ async function sendStep(interaction, session, isDeferred = false) {
         )];
 
     } else if (step === 'pick_approval_role') {
-        embed = stepEmbed('Step 4: Approver Role', 'Which role can approve or deny verification requests?\n\nEnter the role ID.');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_enterapprole_${interaction.user.id}`).setLabel('Enter Approver Role ID').setStyle(ButtonStyle.Primary)
-        )];
+        embed = stepEmbed('Step 4: Approver Role', 'Which role can approve or deny verification requests? Pick it from the list.');
+        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_approle_${interaction.user.id}`).setPlaceholder('Pick the approver role…').setMinValues(1).setMaxValues(1))];
 
     } else if (step === 'pick_review_channel') {
-        embed = stepEmbed('Step 5: Review Channel', 'Which channel should pending verification requests be posted in for staff to review?');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_enterreviewch_${interaction.user.id}`).setLabel('Enter Channel ID').setStyle(ButtonStyle.Primary)
-        )];
+        embed = stepEmbed('Step 5: Review Channel', 'Which channel should verification requests go to for staff to review? Pick it from the list.');
+        components = [new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId(`vsel_reviewch_${interaction.user.id}`).setPlaceholder('Pick the review channel…').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))];
 
     } else if (step === 'pick_log_channel') {
-        embed = stepEmbed('Step 6: Log Channel', 'Which channel should verification approvals/denials be logged in?');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_enterlogch_${interaction.user.id}`).setLabel('Enter Channel ID').setStyle(ButtonStyle.Primary)
-        )];
+        embed = stepEmbed('Step 6: Log Channel', 'Which channel should approvals and denials be logged in? Pick it from the list.');
+        components = [new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId(`vsel_logch_${interaction.user.id}`).setPlaceholder('Pick the log channel…').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))];
 
     } else if (step === 'pick_rank_categories') {
         const existing = (session.rankCategories || []).map(c => `• **${c.name}** → <@&${c.roleId}>`).join('\n') || '*None added yet*';
-        embed = stepEmbed('Optional: Rank Categories', `Do you want rank-based role assignment?\n\nWhen enabled, members pick their rank before verifying and get the matching role assigned.\n\n**Categories added so far:**\n${existing}`);
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_addrank_${interaction.user.id}`).setLabel('➕ Add a Rank').setStyle(ButtonStyle.Primary),
+        embed = stepEmbed('Optional: Rank Categories', `Do you want members to pick their rank when they verify?\n\n**Pick the rank roles from the list** — each role becomes a choice in the dropdown (named after the role). Use **➕ Custom name** if you want a different name shown.\n\n**Ranks so far:**\n${existing}`);
+        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_ranks_${interaction.user.id}`).setPlaceholder('Pick rank roles to add…').setMinValues(1).setMaxValues(25)), new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`vsetup_addrank_${interaction.user.id}`).setLabel('➕ Custom name').setStyle(ButtonStyle.Secondary),
             ...(session.rankCategories?.length ? [new ButtonBuilder().setCustomId(`vsetup_rankdone_${interaction.user.id}`).setLabel('✅ Done Adding Ranks').setStyle(ButtonStyle.Success)] : []),
             new ButtonBuilder().setCustomId(`vsetup_skipranks_${interaction.user.id}`).setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary)
         )];
 
     } else if (step === 'pick_notify_role') {
-        embed = stepEmbed('Optional: Notify Role', 'Should a role be pinged in the review channel (or log channel) whenever someone submits a verification?\n\nPaste the role ID or mention, or skip to disable.');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`vsetup_enternotifyrole_${interaction.user.id}`).setLabel('Enter Notify Role').setStyle(ButtonStyle.Primary),
+        embed = stepEmbed('Optional: Notify Role', 'Should a role be pinged when someone verifies or submits a request? Pick it from the list, or skip.');
+        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_notify_${interaction.user.id}`).setPlaceholder('Pick a role to ping…').setMinValues(1).setMaxValues(1)), new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId(`vsetup_skipnotify_${interaction.user.id}`).setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary)
         )];
 
@@ -238,7 +229,7 @@ async function sendStep(interaction, session, isDeferred = false) {
     // Already answered (e.g. "✅ Roles saved") — send the next step as a follow-up instead
     if (interaction.replied || interaction.deferred) return interaction.followUp({ ...payload, flags: 64 });
     if (interaction.isModalSubmit?.() || interaction.isChatInputCommand?.()) return interaction.reply({ ...payload, flags: 64 });
-    if (interaction.isButton?.()) return interaction.update(payload);
+    if (interaction.isButton?.() || interaction.isAnySelectMenu?.()) return interaction.update(payload);
     return interaction.reply({ ...payload, flags: 64 });
 }
 
@@ -685,6 +676,53 @@ async function handleVerificationInteraction(interaction, client) {
 
     // ── Setup wizard buttons ──────────────────────────────────────────────────
     const session = pendingSetups.get(userId);
+
+    // ── Setup wizard: role / channel pickers (no IDs needed) ──
+    if (id.startsWith('vsel_') && id.endsWith(`_${userId}`)) {
+        if (!session) return interaction.reply({ content: '❌ Session expired. Run `/setup verification` again.', flags: 64 });
+        const what = id.slice(5, -(userId.length + 1));
+        const v = interaction.values || [];
+        let note = '';
+        if (what === 'roles') {
+            session.roleIds = v;
+            session.step = 'pick_channel';
+            note = `✅ Roles: ${v.map(r => `<@&${r}>`).join(', ')}`;
+        } else if (what === 'channel') {
+            session.channelId = v[0];
+            session.step = (session.method === 'button' || session.method === 'slash') ? 'pick_rank_categories'
+                : session.method === 'dm' ? 'pick_dm_questions' : 'pick_format_strictness';
+            note = `✅ Verify channel: <#${v[0]}>`;
+        } else if (what === 'approle') {
+            session.approvalRoleId = v[0];
+            session.step = 'pick_review_channel';
+            note = `✅ Approver role: <@&${v[0]}>`;
+        } else if (what === 'reviewch') {
+            session.reviewChannelId = v[0];
+            session.step = 'pick_log_channel';
+            note = `✅ Review channel: <#${v[0]}>`;
+        } else if (what === 'logch') {
+            session.logChannelId = v[0];
+            session.step = 'pick_rank_categories';
+            note = `✅ Log channel: <#${v[0]}>`;
+        } else if (what === 'ranks') {
+            session.rankCategories = session.rankCategories || [];
+            for (const rid of v) {
+                if (session.rankCategories.some(c => c.roleId === rid)) continue;
+                const role = interaction.guild.roles.cache.get(rid);
+                session.rankCategories.push({ name: role?.name || 'Rank', roleId: rid });
+            }
+            session.rankCategories = session.rankCategories.slice(0, 25);
+            session.step = 'pick_rank_categories';
+            note = `✅ Ranks: ${session.rankCategories.map(c => c.name).join(', ')}`;
+        } else if (what === 'notify') {
+            session.notifyRoleId = v[0];
+            session.step = 'pick_embed_desc';
+            note = `✅ Notify role: <@&${v[0]}>`;
+        } else return false;
+        pendingSetups.set(userId, session);
+        await sendStep(interaction, session);
+        return interaction.followUp({ content: note, flags: 64 }).catch(() => {});
+    }
 
     if (id.startsWith('vsetup_method_') && id.endsWith(`_${userId}`)) {
         if (!session) return interaction.reply({ content: '❌ No active setup. Run `/setup verification` to start.', flags: 64 });

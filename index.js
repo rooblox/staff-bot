@@ -402,6 +402,20 @@ function scheduleTicketReping(ticket, panel, guild) {
     client.ticketRepingTimeouts.set(ticket.caseId, timeout);
 }
 
+// "HR | Leadership, @Support, 123456789" → role IDs in this server (names, @mentions or IDs all work)
+async function resolveRoleList(guild, raw) {
+    const roles = guild ? await guild.roles.fetch().catch(() => guild.roles.cache) : new Map();
+    const ids = [], missing = [];
+    for (const part of String(raw || '').split(',').map(s => s.trim()).filter(Boolean)) {
+        const id = part.match(/(\d{17,20})/)?.[1];
+        if (id && (!guild || roles.get(id))) { ids.push(id); continue; }
+        const name = part.replace(/^@/, '').toLowerCase();
+        const hit = [...roles.values()].find(r => r.name.toLowerCase() === name) || [...roles.values()].find(r => r.name.toLowerCase().includes(name));
+        if (hit) ids.push(hit.id); else missing.push(part);
+    }
+    return { ids: [...new Set(ids)], missing };
+}
+
 // Inactivity is now handled by checkTicketInactivity() every hour (restart-safe).
 // Kept so existing callers don't break.
 function scheduleTicketInactivity() {}
@@ -2264,6 +2278,12 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
         return;
     }
 
+    // Verification setup role / channel pickers
+    if ((interaction.isRoleSelectMenu?.() || interaction.isChannelSelectMenu?.()) && interaction.customId.startsWith('vsel_')) {
+        try { await handleVerificationInteraction(interaction, client); } catch (err) { console.error('[verify setup picker]', err); }
+        return;
+    }
+
     if (interaction.isStringSelectMenu()) {
         // ── Application queue: picked an application → Pass / Decline buttons ──
         if (interaction.customId.startsWith('appq_pick_')) {
@@ -2429,7 +2449,7 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
                 new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('name').setLabel('Category Name').setStyle(TextInputStyle.Short).setRequired(true).setValue(cat.name)),
                 new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('emoji').setLabel('Emoji (optional)').setStyle(TextInputStyle.Short).setRequired(false).setValue(cat.emoji || '')),
                 new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('description').setLabel('Description (optional)').setStyle(TextInputStyle.Short).setRequired(false).setValue(cat.description || '')),
-                new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('pingroles').setLabel('Ping Role IDs (comma separated)').setStyle(TextInputStyle.Short).setRequired(true).setValue(currentRoleIds).setPlaceholder('e.g. 123456789, 987654321'))
+                new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('pingroles').setLabel('Roles to ping (names, commas between)').setStyle(TextInputStyle.Short).setRequired(true).setValue(currentRoleIds.split(',').map(s => s.trim()).filter(Boolean).map(id => interaction.guild.roles.cache.get(id)?.name || id).join(', ').slice(0, 4000)).setPlaceholder('e.g. HR | Leadership, Support Team'))
             );
             await interaction.showModal(modal);
             return;
@@ -2865,7 +2885,7 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
                 new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('name').setLabel('Category Name').setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder('e.g. General Support')),
                 new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('emoji').setLabel('Emoji (optional)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('e.g. 🎫')),
                 new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('description').setLabel('Description (optional)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('e.g. For general questions')),
-                new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('pingroles').setLabel('Ping Role IDs (comma separated)').setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder('e.g. 123456789, 987654321'))
+                new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('pingroles').setLabel('Roles to ping (names, commas between)').setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder('e.g. HR | Leadership, Support Team'))
             );
             await interaction.showModal(modal);
             return;
@@ -5573,7 +5593,8 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 const emoji = interaction.fields.getTextInputValue('emoji') || null;
                 const description = interaction.fields.getTextInputValue('description') || null;
                 const pingRolesRaw = interaction.fields.getTextInputValue('pingroles');
-                const pingRoleIds = pingRolesRaw.split(',').map(r => r.trim()).filter(r => r.length > 0);
+                const { ids: pingRoleIds, missing: missingRoles } = await resolveRoleList(interaction.guild, pingRolesRaw);
+                if (!pingRoleIds.length) return interaction.editReply({ content: `❌ Couldn't find ${missingRoles.length ? `**${missingRoles.join('**, **')}**` : 'those roles'} in this server. Type the role names exactly as they show (commas between them).` });
                 const pingRoleId = pingRoleIds[0] || null;
 
                 const panel = await TicketPanel.findById(panelId);
@@ -5603,7 +5624,8 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 const emoji = interaction.fields.getTextInputValue('emoji') || null;
                 const description = interaction.fields.getTextInputValue('description') || null;
                 const pingRolesRaw = interaction.fields.getTextInputValue('pingroles');
-                const pingRoleIds = pingRolesRaw.split(',').map(r => r.trim()).filter(r => r.length > 0);
+                const { ids: pingRoleIds, missing: missingRoles } = await resolveRoleList(interaction.guild, pingRolesRaw);
+                if (!pingRoleIds.length) return interaction.editReply({ content: `❌ Couldn't find ${missingRoles.length ? `**${missingRoles.join('**, **')}**` : 'those roles'} in this server. Type the role names exactly as they show (commas between them).` });
                 const pingRoleId = pingRoleIds[0] || null;
 
                 const panel = await TicketPanel.findById(panelId);

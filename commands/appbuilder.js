@@ -73,6 +73,30 @@ async function channelOptions(client, guildId) {
         .slice(0, 25);
 }
 
+// Roles in a server, highest first (for "pick a role" dropdowns — no IDs needed)
+async function roleOptions(client, guildId) {
+    const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null);
+    if (!guild) return [];
+    const roles = await guild.roles.fetch().catch(() => guild.roles.cache);
+    return [...roles.values()]
+        .filter(r => r.id !== guild.id && !r.managed)
+        .sort((a, b) => b.position - a.position)
+        .map(r => ({ label: `@${r.name}`.slice(0, 100), value: r.id }))
+        .slice(0, 25);
+}
+// "@Role", "Role name", "<@&id>" or an ID → role ID in that server
+async function resolveRoleIn(client, guildId, raw) {
+    const s = String(raw || '').trim();
+    const id = s.match(/(\d{17,20})/)?.[1];
+    const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null);
+    if (!guild) return id || null;
+    const roles = await guild.roles.fetch().catch(() => guild.roles.cache);
+    if (id && roles.get(id)) return id;
+    const name = s.replace(/^@/, '').toLowerCase();
+    const hit = [...roles.values()].find(r => r.name.toLowerCase() === name) || [...roles.values()].find(r => r.name.toLowerCase().includes(name));
+    return hit?.id || id || null;
+}
+
 /** Create the "type a channel ID" button */
 function manualIdButton(customId, label = '✏️ Enter channel ID manually') {
     return new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(ButtonStyle.Secondary);
@@ -145,9 +169,12 @@ async function sendSetupStep(interaction, session, client, isUpdate = false) {
         rows.push(new ActionRowBuilder().addComponents(manualIdButton(`absetup_manual_ticket_channel_${interaction.user.id}`)));
         components = rows;
     } else if (step === 'notify_role') {
-        embed = stepEmbed('⚙️ Setup — Step 5/5: Notify Role', 'Enter the **role ID** to ping when a new application comes in.\n\nSend `skip` to use the default role.');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`absetup_role_modal_${interaction.user.id}`).setLabel('Enter Role ID').setStyle(ButtonStyle.Primary),
+        embed = stepEmbed('⚙️ Setup — Step 5/5: Notify Role', 'Which role should be pinged when a new application comes in?\n\n**Pick it from the list**, or press **Type the role name** if it isn\'t there.');
+        const ropts = await roleOptions(interaction.client, session.logServerId);
+        components = [
+            ...(ropts.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`absetup_role_pick_${interaction.user.id}`).setPlaceholder('Pick the role to ping…').addOptions(ropts))] : []),
+            new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`absetup_role_modal_${interaction.user.id}`).setLabel('Type the role name').setStyle(ButtonStyle.Secondary),
             new ButtonBuilder().setCustomId(`absetup_role_skip_${interaction.user.id}`).setLabel('Skip (use default)').setStyle(ButtonStyle.Secondary)
         )];
     } else if (step === 'details') {
@@ -1090,9 +1117,12 @@ async function sendSetupStepDM(dmChannel, userId, session, client) {
         rows.push(new ActionRowBuilder().addComponents(manualIdButton(`absetup_manual_ticket_channel_${userId}`)));
         components = rows;
     } else if (step === 'notify_role') {
-        embed = stepEmbed('⚙️ Setup 5/5 — Notify Role', 'What role should be pinged when a new application comes in?\n\nUse the button below or type `skip` to use the default role.');
-        components = [new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`absetup_role_modal_${userId}`).setLabel('Enter Role ID').setStyle(ButtonStyle.Primary),
+        embed = stepEmbed('⚙️ Setup 5/5 — Notify Role', 'What role should be pinged when a new application comes in?\n\n**Pick it from the list**, or press **Type the role name** if it isn\'t there.');
+        const ropts = client ? await roleOptions(client, session.logServerId) : [];
+        components = [
+            ...(ropts.length ? [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`absetup_role_pick_${userId}`).setPlaceholder('Pick the role to ping…').addOptions(ropts))] : []),
+            new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`absetup_role_modal_${userId}`).setLabel('Type the role name').setStyle(ButtonStyle.Secondary),
             new ButtonBuilder().setCustomId(`absetup_role_skip_${userId}`).setLabel('Skip (use default)').setStyle(ButtonStyle.Secondary)
         )];
     } else if (step === 'details') {
@@ -1269,15 +1299,26 @@ async function handleSetupInteraction(interaction, client) {
 
     // ── Notify role ───────────────────────────────────────────────────────────
     if (id === `absetup_role_modal_${userId}`) {
-        const modal = new ModalBuilder().setCustomId(`absetup_modal_notify_role_${userId}`).setTitle('Notify Role ID');
+        const modal = new ModalBuilder().setCustomId(`absetup_modal_notify_role_${userId}`).setTitle('Notify Role');
         modal.addComponents(new ActionRowBuilder().addComponents(
-            new TextInputBuilder().setCustomId('role_id').setLabel('Role ID').setStyle(TextInputStyle.Short).setRequired(true)
+            new TextInputBuilder().setCustomId('role_id').setLabel('Role name (or @mention / ID)').setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder('e.g. HR | Leadership')
         ));
         return interaction.showModal(modal);
     }
 
+    if (id === `absetup_role_pick_${userId}`) {
+        session.notifyRoleId = interaction.values[0];
+        session.step = 'details';
+        pendingSetups.set(userId, session);
+        await interaction.update({ embeds: [builderEmbed('✅ Notify role set', `<@&${session.notifyRoleId}> will be pinged for new applications.`)], components: [] });
+        const dm = await interaction.user.createDM();
+        await sendSetupStepDM(dm, userId, session, client);
+        return true;
+    }
+
     if (id === `absetup_modal_notify_role_${userId}`) {
-        const roleId = interaction.fields.getTextInputValue('role_id').trim();
+        const roleId = await resolveRoleIn(client, session.logServerId, interaction.fields.getTextInputValue('role_id'));
+        if (!roleId) return interaction.reply({ content: '❌ Couldn\'t find a role with that name in the log server. Check the spelling and try again.', flags: 64 });
         session.notifyRoleId = roleId;
         session.step = 'details';
         pendingSetups.set(userId, session);
