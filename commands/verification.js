@@ -163,8 +163,10 @@ async function sendStep(interaction, session, isDeferred = false) {
         )];
 
     } else if (step === 'pick_roles') {
-        embed = stepEmbed('Step 2: Roles to Assign', 'Which role(s) should verified members get?\n\n**Pick them from the list** — you can search by typing, and pick more than one.');
-        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_roles_${interaction.user.id}`).setPlaceholder('Pick the role(s) to give…').setMinValues(1).setMaxValues(10))];
+        embed = stepEmbed('Step 2: Role EVERYONE gets', 'Pick the role(s) **every** verified member gets, like `Verified`.\n\n👉 **Don\'t pick department roles here.** You\'ll pick those in the **Departments** step, where members choose their own department and each one gets only theirs.\n\nNo shared role? Press **Skip**.');
+        components = [
+            new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_roles_${interaction.user.id}`).setPlaceholder('Pick the role everyone gets…').setMinValues(1).setMaxValues(10)),
+            new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vsetup_noroles_${interaction.user.id}`).setLabel('⏭️ Skip — no shared role').setStyle(ButtonStyle.Secondary))];
 
     } else if (step === 'pick_channel') {
         embed = stepEmbed('Step 3: Verify Channel', 'Which channel should the verification panel be posted in? Pick it from the list.');
@@ -203,8 +205,8 @@ async function sendStep(interaction, session, isDeferred = false) {
 
     } else if (step === 'pick_rank_categories') {
         const existing = (session.rankCategories || []).map(c => `• **${c.name}** → <@&${c.roleId}>`).join('\n') || '*None added yet*';
-        embed = stepEmbed('Optional: Rank Categories', `Do you want members to pick their rank when they verify?\n\n**Pick the rank roles from the list** — each role becomes a choice in the dropdown (named after the role). Use **➕ Custom name** if you want a different name shown.\n\n**Ranks so far:**\n${existing}`);
-        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_ranks_${interaction.user.id}`).setPlaceholder('Pick rank roles to add…').setMinValues(1).setMaxValues(25)), new ActionRowBuilder().addComponents(
+        embed = stepEmbed('Departments / Ranks', `Have more than one department or team in this server? **Pick each department\'s role here.**\n\nMembers pick their department from a dropdown on the panel and only get **that** role (after its leads approve). Each role becomes a choice, named after the role. Use **➕ Custom name** for a different name.\n\n**Departments so far:**\n${existing}`);
+        components = [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_ranks_${interaction.user.id}`).setPlaceholder('Pick the department roles…').setMinValues(1).setMaxValues(25)), new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId(`vsetup_addrank_${interaction.user.id}`).setLabel('➕ Custom name').setStyle(ButtonStyle.Secondary),
             ...(session.rankCategories?.length ? [new ButtonBuilder().setCustomId(`vsetup_rankdone_${interaction.user.id}`).setLabel('✅ Done Adding Ranks').setStyle(ButtonStyle.Success)] : []),
             new ButtonBuilder().setCustomId(`vsetup_skipranks_${interaction.user.id}`).setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary)
@@ -250,6 +252,132 @@ async function sendStep(interaction, session, isDeferred = false) {
 // FINISH SETUP — save config and post embed
 // ─────────────────────────────────────────────────────────────
 
+// The verification panel (embed + department dropdown + button), built from a saved config or a setup session
+async function buildVerifyPanel(cfg) {
+    const guildId = cfg.guildId;
+    const imgBuf = await generateVerifyCard(cfg.guildName).catch(() => null);
+    const attachment = imgBuf ? { attachment: imgBuf, name: 'verify.png' } : null;
+
+    const verifyEmbed = new EmbedBuilder()
+        .setColor(0x7c3aed)
+        .setTitle('✅ Verification')
+        .setDescription(cfg.embedDescription || 'Click the button below to verify yourself in this server.')
+        .setImage(attachment ? 'attachment://verify.png' : null)
+        .setFooter({ text: 'Kavià Café' });
+
+    const hasRanks = cfg.rankCategories?.length > 0;
+    const needsButton = cfg.method === 'button';
+
+    // Build instructions note
+    const methodNote = {
+        button: hasRanks ? '> Pick your department below, then click **Verify**.' : '> Click the button below to verify yourself.',
+        slash:  hasRanks ? '> Pick your department below, then run **/verify**.' : '> Run **/verify** to verify yourself.',
+        dm:     hasRanks ? '> Pick your department below, then click **Start Verification**.' : '> Click the button below — the bot will DM you a few questions.',
+        format: hasRanks
+            ? (cfg.formatStrict
+                ? `> Pick your department below, then post your verification using the required format:\n${(cfg.formatFields || []).map(f => `> **${f}:**`).join('\n')}`
+                : '> Pick your department below, then send a message in this channel.')
+            : (cfg.formatStrict
+                ? `> Post your verification in this channel using the required format:\n${(cfg.formatFields || []).map(f => `> **${f}:**`).join('\n')}`
+                : '> Send a message in this channel to submit your verification.')
+    }[cfg.method] || '';
+    verifyEmbed.setDescription((cfg.embedDescription || 'Welcome!') + (methodNote ? `\n\n${methodNote}` : ''));
+
+    const components = [];
+
+    // Rank dropdown (shown first if ranks exist)
+    if (hasRanks) {
+        components.push(new ActionRowBuilder().addComponents(
+            new StringSelectMenuBuilder()
+                .setCustomId(`verify_pick_rank_${guildId}`)
+                .setPlaceholder('Pick your department...')
+                .addOptions(cfg.rankCategories.map(c => ({ label: c.name, value: c.roleId })))
+        ));
+    }
+
+    // Action button
+    if (needsButton || cfg.method === 'dm') {
+        components.push(new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(cfg.method === 'dm' ? `verify_dm_start_${guildId}` : `verify_click_${guildId}`)
+                .setLabel(cfg.method === 'dm' ? '💬 Start Verification' : '✅ Verify')
+                .setStyle(cfg.method === 'dm' ? ButtonStyle.Primary : ButtonStyle.Success)
+        ));
+    }
+
+    const msgPayload = {
+        embeds: [verifyEmbed],
+        ...(attachment ? { files: [attachment] } : {}),
+        ...(components.length ? { components } : {})
+    };
+
+    return msgPayload;
+}
+
+
+// ─────────────────────────────────────────────────────────────
+// EDIT an existing setup (add/remove departments, approvers, text) without starting over
+// ─────────────────────────────────────────────────────────────
+async function refreshVerifyPanel(client, config) {
+    const ch = config.channelId ? await client.channels.fetch(config.channelId).catch(() => null) : null;
+    if (!ch?.isTextBased()) return false;
+    const cfg = { ...(config.toObject ? config.toObject() : config), guildId: config.guildId };
+    const payload = await buildVerifyPanel(cfg);
+    let msg = config.panelMessageId ? await ch.messages.fetch(config.panelMessageId).catch(() => null) : null;
+    if (!msg) {
+        const recent = await ch.messages.fetch({ limit: 50 }).catch(() => null);
+        msg = recent ? [...recent.values()].find(m => m.author.id === client.user.id &&
+            m.components.some(r => r.components.some(c => String(c.customId || '').startsWith('verify_') && String(c.customId).endsWith(`_${config.guildId}`)))) : null;
+    }
+    if (msg) {
+        await msg.edit({ ...payload, attachments: [] }).catch(() => {});
+    } else {
+        msg = await ch.send(payload).catch(() => null);
+    }
+    if (msg) { const { VerifyConfig } = db(); await VerifyConfig.updateOne({ guildId: config.guildId }, { panelMessageId: msg.id }); }
+    return !!msg;
+}
+
+function verifyEditMenu(config, userId, note = '') {
+    const cats = config.rankCategories || [];
+    const embed = new EmbedBuilder().setColor(0x7c3aed).setTitle(`⚙️ Verification — ${config.guildName || 'this server'}`)
+        .setDescription('Verification is already set up here. Change what you need below — the panel updates by itself.')
+        .addFields(
+            { name: '👥 Role everyone gets', value: config.roleIds?.length ? config.roleIds.map(r => `<@&${r}>`).join(', ') : '*None*', inline: true },
+            { name: '📍 Panel channel', value: config.channelId ? `<#${config.channelId}>` : '—', inline: true },
+            { name: `🏢 Departments (${cats.length})`, value: cats.length
+                ? cats.map(c => `• **${c.name}** → <@&${c.roleId}>${c.approverRoleId ? ` · approved by <@&${c.approverRoleId}>` : ' · *general approvers*'}`).join('\n').slice(0, 1024)
+                : '*None — members just press Verify*' });
+    const rows = [
+        new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_edadd_${userId}`)
+            .setPlaceholder('➕ Add department roles…').setMinValues(1).setMaxValues(Math.max(1, Math.min(10, 25 - cats.length)))),
+    ];
+    if (cats.length) {
+        const opts = cats.slice(0, 25).map((c, i) => ({ label: c.name.slice(0, 100), value: String(i) }));
+        rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`vsetup_edappr_${userId}`).setPlaceholder('👥 Change who approves a department…').addOptions(opts)));
+        rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`vsetup_edremove_${userId}`).setPlaceholder('➖ Remove a department…').addOptions(opts)));
+    }
+    rows.push(new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`vsetup_eddesc_${userId}`).setLabel('✏️ Edit welcome text').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`vsetup_edrestart_${userId}`).setLabel('🔄 Start over').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId(`vsetup_eddone_${userId}`).setLabel('✅ Done').setStyle(ButtonStyle.Success)));
+    return { content: note || null, embeds: [embed], components: rows };
+}
+
+function approverPicker(config, idxs, userId) {
+    const cats = config.rankCategories || [];
+    return {
+        content: null,
+        embeds: [new EmbedBuilder().setColor(0x7c3aed).setTitle('👥 Who approves these departments?')
+            .setDescription('Their requests ping **only** that role, and only that role (or anyone ranked above) can approve them.')],
+        components: [
+            ...idxs.slice(0, 4).map(i => new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
+                .setCustomId(`vsel_edappr${i}_${userId}`).setPlaceholder(`Who approves ${cats[i]?.name}?`.slice(0, 150)).setMinValues(1).setMaxValues(1))),
+            new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vsetup_edback_${userId}`).setLabel('⬅️ Back').setStyle(ButtonStyle.Secondary)),
+        ],
+    };
+}
+
 async function finishSetup(interaction, session, client) {
     const { VerifyConfig } = db();
     const guildId = interaction.guild?.id || session.guildId;
@@ -292,63 +420,9 @@ async function finishSetup(interaction, session, client) {
         return interaction.update(payload);
     }
 
-    const imgBuf = await generateVerifyCard(session.guildName).catch(() => null);
-    const attachment = imgBuf ? { attachment: imgBuf, name: 'verify.png' } : null;
-
-    const verifyEmbed = new EmbedBuilder()
-        .setColor(0x7c3aed)
-        .setTitle('✅ Verification')
-        .setDescription(session.embedDescription || 'Click the button below to verify yourself in this server.')
-        .setImage(attachment ? 'attachment://verify.png' : null)
-        .setFooter({ text: 'Kavià Café' });
-
-    const hasRanks = session.rankCategories?.length > 0;
-    const needsButton = session.method === 'button';
-
-    // Build instructions note
-    const methodNote = {
-        button: hasRanks ? '> Select your rank below, then click **Verify**.' : '> Click the button below to verify yourself.',
-        slash:  hasRanks ? '> Select your rank below, then run **/verify**.' : '> Run **/verify** to verify yourself.',
-        dm:     hasRanks ? '> Select your rank below, then click **Start Verification**.' : '> Click the button below — the bot will DM you a few questions.',
-        format: hasRanks
-            ? (session.formatStrict
-                ? `> Select your rank below, then post your verification using the required format:\n${(session.formatFields || []).map(f => `> **${f}:**`).join('\n')}`
-                : '> Select your rank below, then send a message in this channel.')
-            : (session.formatStrict
-                ? `> Post your verification in this channel using the required format:\n${(session.formatFields || []).map(f => `> **${f}:**`).join('\n')}`
-                : '> Send a message in this channel to submit your verification.')
-    }[session.method] || '';
-    verifyEmbed.setDescription((session.embedDescription || 'Welcome!') + (methodNote ? `\n\n${methodNote}` : ''));
-
-    const components = [];
-
-    // Rank dropdown (shown first if ranks exist)
-    if (hasRanks) {
-        components.push(new ActionRowBuilder().addComponents(
-            new StringSelectMenuBuilder()
-                .setCustomId(`verify_pick_rank_${guildId}`)
-                .setPlaceholder('Select your rank...')
-                .addOptions(session.rankCategories.map(c => ({ label: c.name, value: c.roleId })))
-        ));
-    }
-
-    // Action button
-    if (needsButton || session.method === 'dm') {
-        components.push(new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId(session.method === 'dm' ? `verify_dm_start_${guildId}` : `verify_click_${guildId}`)
-                .setLabel(session.method === 'dm' ? '💬 Start Verification' : '✅ Verify')
-                .setStyle(session.method === 'dm' ? ButtonStyle.Primary : ButtonStyle.Success)
-        ));
-    }
-
-    const msgPayload = {
-        embeds: [verifyEmbed],
-        ...(attachment ? { files: [attachment] } : {}),
-        ...(components.length ? { components } : {})
-    };
-
-    await channel.send(msgPayload);
+    const msgPayload = await buildVerifyPanel({ ...session, guildId });
+    const sentPanel = await channel.send(msgPayload);
+    await VerifyConfig.updateOne({ guildId }, { panelMessageId: sentPanel.id }).catch(() => {});
 
     const successPayload = { content: `✅ Verification system set up! Embed posted in <#${session.channelId}>.`, embeds: [], components: [] };
     if (interaction.deferred || interaction.replied) return interaction.editReply(successPayload);
@@ -364,7 +438,7 @@ async function doVerify(interaction, config, client, rankRoleId = null) {
     const guildId = interaction.guild.id;
 
     // Check already verified (has ALL configured roles)
-    const hasAll = config.roleIds.every(rid => member.roles.cache.has(rid));
+    const hasAll = config.roleIds.length > 0 && config.roleIds.every(rid => member.roles.cache.has(rid));
     if (hasAll) {
         const reply = interaction.deferred ? interaction.editReply.bind(interaction) : (p) => interaction.reply({ ...p, flags: 64 });
         return reply({ content: '✅ You\'re already verified in this server!' });
@@ -648,6 +722,11 @@ async function handleVerificationInteraction(interaction, client) {
             !interaction.member.roles.cache.has(process.env.BOT_PERMS_ROLE_ID)) {
             return interaction.reply({ content: '❌ You need the bot permissions role to run this command.', flags: 64 });
         }
+        const existing = await VerifyConfig.findOne({ guildId: interaction.guild.id });
+        if (existing) {
+            pendingSetups.set(userId, { guildId: interaction.guild.id, guildName: interaction.guild.name, editing: true });
+            return interaction.reply({ ...verifyEditMenu(existing, userId), flags: 64 });
+        }
         const session = {
             guildId: interaction.guild.id,
             guildName: interaction.guild.name,
@@ -667,7 +746,7 @@ async function handleVerificationInteraction(interaction, client) {
         const rankPick = pendingRankPick.get(userId);
         const rankRoleId = (rankPick?.guildId === interaction.guild.id) ? rankPick.rankRoleId : null;
         if (config.rankCategories?.length && !rankRoleId) {
-            return interaction.reply({ content: '⚠️ Please select your rank from the dropdown in the verify channel before running `/verify`.', flags: 64 });
+            return interaction.reply({ content: '⚠️ Please pick your department from the dropdown in the verify channel before running `/verify`.', flags: 64 });
         }
         if (rankRoleId) return interaction.showModal(robloxUsernameModal(interaction.guild.id));
         return doVerify(interaction, config, client, rankRoleId);
@@ -698,12 +777,69 @@ async function handleVerificationInteraction(interaction, client) {
     // ── Setup wizard buttons ──────────────────────────────────────────────────
     const session = pendingSetups.get(userId);
 
+    // ── Editing an existing setup ──
+    if (id.startsWith('vsetup_ed') && id.endsWith(`_${userId}`)) {
+        if (!session?.editing) return interaction.reply({ content: '❌ This menu expired. Run `/setup verification` again.', flags: 64 });
+        const config = await VerifyConfig.findOne({ guildId: session.guildId });
+        if (!config) return interaction.update({ content: '❌ Verification isn\'t set up anymore.', embeds: [], components: [] });
+        const action = id.slice('vsetup_ed'.length, -(userId.length + 1));
+        if (action === 'done') { pendingSetups.delete(userId); return interaction.update({ content: '✅ All saved.', embeds: [], components: [] }); }
+        if (action === 'back') return interaction.update(verifyEditMenu(config, userId));
+        if (action === 'restart') {
+            const fresh = { guildId: session.guildId, guildName: session.guildName, step: 'pick_method' };
+            pendingSetups.set(userId, fresh);
+            return sendStep(interaction, fresh);
+        }
+        if (action === 'desc') {
+            return interaction.showModal(new ModalBuilder().setCustomId(`vsetup_modal_eddesc_${userId}`).setTitle('Welcome text').addComponents(
+                new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('description').setLabel('Shown on the verification panel')
+                    .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(1500).setValue((config.embedDescription || 'Welcome!').slice(0, 1500)))));
+        }
+        if (action === 'remove') {
+            const i = Number(interaction.values[0]);
+            const [gone] = config.rankCategories.splice(i, 1);
+            await config.save();
+            await refreshVerifyPanel(client, config);
+            return interaction.update(verifyEditMenu(config, userId, gone ? `🗑️ Removed **${gone.name}**. The panel is updated.` : ''));
+        }
+        if (action === 'appr') return interaction.update(approverPicker(config, [Number(interaction.values[0])], userId));
+        return false;
+    }
+
     // ── Setup wizard: role / channel pickers (no IDs needed) ──
     if (id.startsWith('vsel_') && id.endsWith(`_${userId}`)) {
         if (!session) return interaction.reply({ content: '❌ Session expired. Run `/setup verification` again.', flags: 64 });
         const what = id.slice(5, -(userId.length + 1));
         const v = interaction.values || [];
         let note = '';
+        if (session.editing && (what === 'edadd' || what.startsWith('edappr'))) {
+            const config = await VerifyConfig.findOne({ guildId: session.guildId });
+            if (!config) return interaction.update({ content: '❌ Verification isn\'t set up anymore.', embeds: [], components: [] });
+            config.rankCategories = config.rankCategories || [];
+            if (what === 'edadd') {
+                const added = [];
+                for (const rid of v) {
+                    if (config.rankCategories.some(c => c.roleId === rid) || config.rankCategories.length >= 25) continue;
+                    config.rankCategories.push({ name: interaction.guild.roles.cache.get(rid)?.name || 'Department', roleId: rid });
+                    added.push(config.rankCategories.length - 1);
+                }
+                await config.save();
+                await refreshVerifyPanel(client, config);
+                if (!added.length) return interaction.update(verifyEditMenu(config, userId, 'Those are already departments.'));
+                await interaction.update(approverPicker(config, added, userId));
+                return interaction.followUp({ content: `✅ Added **${added.map(i => config.rankCategories[i].name).join('**, **')}** to the panel. Now pick who approves ${added.length > 1 ? 'them' : 'it'} (or press Back to use the general approvers).`, flags: 64 });
+            }
+            const i = Number(what.replace('edappr', ''));
+            if (config.rankCategories[i]) config.rankCategories[i].approverRoleId = v[0];
+            config.markModified('rankCategories');
+            await config.save();
+            if (config.reviewChannelId) {
+                const rc = await client.channels.fetch(config.reviewChannelId).catch(() => null);
+                if (rc && !rc.permissionOverwrites?.cache.has(v[0])) await rc.permissionOverwrites.edit(v[0], { ViewChannel: true, SendMessages: true }).catch(() => {});
+            }
+            const left = config.rankCategories.map((c, j) => j).filter(j => !config.rankCategories[j].approverRoleId && j !== i);
+            return interaction.update(verifyEditMenu(config, userId, `✅ **${config.rankCategories[i]?.name}** requests now go to <@&${v[0]}>.`));
+        }
         if (what === 'roles') {
             session.roleIds = v;
             session.step = 'pick_channel';
@@ -844,9 +980,19 @@ async function handleVerificationInteraction(interaction, client) {
         return interaction.showModal(modal);
     }
 
+    if (id === `vsetup_noroles_${userId}`) {
+        if (!session) return;
+        session.roleIds = [];
+        session.step = 'pick_channel';
+        pendingSetups.set(userId, session);
+        return sendStep(interaction, session);
+    }
+
     if (id === `vsetup_rankdone_${userId}` || id === `vsetup_skipranks_${userId}`) {
         if (!session) return;
         if (id === `vsetup_skipranks_${userId}`) session.rankCategories = [];
+        if (!session.roleIds?.length && !session.rankCategories?.length)
+            return interaction.reply({ content: '⚠️ You skipped the shared role, so pick at least one department role — otherwise verifying wouldn\'t give anything.', flags: 64 });
         session.step = session.rankCategories?.length ? 'pick_rank_approvers' : 'pick_notify_role';
         pendingSetups.set(userId, session);
         return sendStep(interaction, session);
@@ -1004,6 +1150,16 @@ async function handleVerificationInteraction(interaction, client) {
             return sendStep(interaction, session, false);
         }
 
+        if (id === `vsetup_modal_eddesc_${userId}`) {
+            const config = session?.editing ? await VerifyConfig.findOne({ guildId: session.guildId }) : null;
+            if (!config) return interaction.reply({ content: '❌ This menu expired. Run `/setup verification` again.', flags: 64 });
+            config.embedDescription = interaction.fields.getTextInputValue('description');
+            await config.save();
+            await refreshVerifyPanel(client, config);
+            if (interaction.isFromMessage?.()) return interaction.update(verifyEditMenu(config, userId, '✅ Welcome text updated on the panel.'));
+            return interaction.reply({ ...verifyEditMenu(config, userId, '✅ Welcome text updated on the panel.'), flags: 64 });
+        }
+
         if (id === `vsetup_modal_desc_${userId}`) {
             if (!session) return interaction.reply({ content: '❌ Session expired.', flags: 64 });
             session.embedDescription = interaction.fields.getTextInputValue('description');
@@ -1047,7 +1203,7 @@ async function handleVerificationInteraction(interaction, client) {
         const rankPick = pendingRankPick.get(userId);
         const rankRoleId = (rankPick?.guildId === guildId) ? rankPick.rankRoleId : null;
         if (config.rankCategories?.length && !rankRoleId) {
-            return interaction.editReply({ content: '⚠️ Please select your rank from the dropdown before clicking Verify.' });
+            return interaction.editReply({ content: '⚠️ Please pick your department from the dropdown before clicking Verify.' });
         }
         return doVerify(interaction, config, client, null);
     }
@@ -1074,7 +1230,7 @@ async function handleVerificationInteraction(interaction, client) {
         if (!config || config.method !== 'dm') return;
 
         const member = interaction.member;
-        const hasAll = config.roleIds.every(rid => member.roles.cache.has(rid));
+        const hasAll = config.roleIds.length > 0 && config.roleIds.every(rid => member.roles.cache.has(rid));
         if (hasAll) return interaction.reply({ content: '✅ You\'re already verified!', flags: 64 });
 
         if (!config.dmQuestions?.length) return interaction.reply({ content: '❌ No questions configured — contact a staff member.', flags: 64 });
@@ -1084,7 +1240,7 @@ async function handleVerificationInteraction(interaction, client) {
         const rankRoleId = (rankPick?.guildId === guildId) ? rankPick.rankRoleId : null;
         const rankName   = rankRoleId ? rankPick.rankName : null;
         if (config.rankCategories?.length && !rankRoleId) {
-            return interaction.reply({ content: '⚠️ Please select your rank from the dropdown before starting verification.', flags: 64 });
+            return interaction.reply({ content: '⚠️ Please pick your department from the dropdown before starting verification.', flags: 64 });
         }
         if (rankRoleId) pendingRankPick.delete(userId);
 
@@ -1231,7 +1387,7 @@ async function handleVerificationMessage(message, client) {
 
     // Check already verified
     const member = message.member;
-    const hasAll = config.roleIds.every(rid => member?.roles.cache.has(rid));
+    const hasAll = config.roleIds.length > 0 && config.roleIds.every(rid => member?.roles.cache.has(rid));
     if (hasAll) {
         await message.reply({ content: '✅ You\'re already verified!', allowedMentions: { repliedUser: false } });
         return true;
@@ -1260,7 +1416,7 @@ async function handleVerificationMessage(message, client) {
     if (rankRoleId) pendingRankPick.delete(message.author.id);
 
     if (config.rankCategories?.length && !rankRoleId) {
-        await message.reply({ content: '⚠️ Please select your rank from the dropdown in the verify channel before submitting.', allowedMentions: { repliedUser: false } });
+        await message.reply({ content: '⚠️ Please pick your department from the dropdown in the verify channel before submitting.', allowedMentions: { repliedUser: false } });
         return true;
     }
 

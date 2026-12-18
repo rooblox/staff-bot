@@ -501,6 +501,7 @@ const verifyConfigSchema = new mongoose.Schema({
     rankCategories:  [{ name: String, roleId: String, approverRoleId: String }], // approverRoleId: that department's leads approve it
     // notify role pinged in review channel when someone verifies (optional)
     notifyRoleId:    String,
+    panelMessageId:  String,                    // the posted panel (refreshed when departments change)
     updatedAt:       Date
 }, { versionKey: false });
 const VerifyConfig = mongoose.model('VerifyConfig', verifyConfigSchema);
