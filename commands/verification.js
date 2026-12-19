@@ -87,47 +87,57 @@ const verifyCommand = new SlashCommandBuilder()
 // Background image path — place bg.png in assets/verification/bg.png
 const BG_PATH = path.join(__dirname, '..', 'assets', 'verification', 'bg.png');
 
-async function generateVerifyCard(serverName) {
-    const { createCanvas, loadImage } = getCanvas();
-    const W = 900, H = 300;
+// Same look as the session / applications banners: blurred café background, glowing title, pills.
+// mode 'panel' = the verify panel · mode 'verified' = the "you're verified" card
+async function generateVerifyCard(serverName, { mode = 'panel', pills = null } = {}) {
+    const { createCanvas, loadImage, GlobalFonts } = getCanvas();
+    try { GlobalFonts.registerFromPath(path.join(__dirname, 'banner-font-bold.ttf'), 'KaviaFont'); } catch {}
+    try { GlobalFonts.registerFromPath(path.join(__dirname, 'banner-font-regular.ttf'), 'KaviaFontReg'); } catch {}
+    const W = 1200, H = 300;
     const canvas = createCanvas(W, H);
     const ctx = canvas.getContext('2d');
-
-    // Background
     try {
-        const bg = await loadImage(BG_PATH);
-        ctx.drawImage(bg, 0, 0, W, H);
+        ctx.drawImage(await loadImage(path.join(__dirname, 'banner-bg1.png')), 0, 0, W, H);
     } catch {
-        // fallback gradient if bg missing
         const grad = ctx.createLinearGradient(0, 0, W, H);
-        grad.addColorStop(0, '#1a0a2e');
-        grad.addColorStop(1, '#2d1b6b');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, W, H);
+        grad.addColorStop(0, '#1a0a2e'); grad.addColorStop(1, '#2d1b6b');
+        ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
     }
-
-    // Purple overlay
-    ctx.fillStyle = 'rgba(60, 0, 120, 0.55)';
+    ctx.fillStyle = mode === 'verified' ? 'rgba(5,25,15,0.38)' : 'rgba(10,0,25,0.34)';
     ctx.fillRect(0, 0, W, H);
 
-    // "KAVIÀ CAFÉ" — large bold white with purple shadow
-    ctx.textAlign = 'center';
-    ctx.shadowColor = '#7c3aed';
-    ctx.shadowBlur = 18;
+    const glow = mode === 'verified' ? 'rgba(60,220,140,' : 'rgba(200,80,255,';
+    ctx.save();
+    ctx.font = 'bold 100px KaviaFont, sans-serif'; ctx.textAlign = 'center';
+    ctx.shadowColor = glow + '0.9)'; ctx.shadowBlur = 32; ctx.fillStyle = glow + '0.4)'; ctx.fillText('KAVIA CAFÉ', W / 2, 108);
+    ctx.shadowBlur = 14; ctx.fillStyle = glow + '0.3)'; ctx.fillText('KAVIA CAFÉ', W / 2, 108);
+    ctx.shadowBlur = 0; ctx.fillStyle = '#ffffff'; ctx.fillText('KAVIA CAFÉ', W / 2, 108);
+    ctx.restore();
 
-    ctx.font = 'bold 72px Arial';
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText('KAVIÀ CAFÉ', W / 2, H / 2 - 10);
+    ctx.save();
+    ctx.font = '26px KaviaFontReg, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = mode === 'verified' ? 'rgba(190,255,215,0.95)' : 'rgba(220,185,255,0.95)';
+    ctx.fillText(`${String(serverName || '').replace(/[^\x20-\x7E\u00C0-\u017F|·]/g, '').trim()}  ·  ${mode === 'verified' ? 'Welcome in!' : 'Verification'}`, W / 2, 142);
+    ctx.restore();
 
-    // Subtitle — server name
-    ctx.shadowBlur = 8;
-    ctx.font = 'bold 28px Arial';
-    ctx.fillStyle = '#e0d7ff';
-    ctx.letterSpacing = '4px';
-    ctx.fillText(serverName.toUpperCase(), W / 2, H / 2 + 48);
-
-    ctx.shadowBlur = 0;
-
+    const list = pills || (mode === 'verified'
+        ? [{ label: '✓ VERIFIED', bg: 'rgba(20,110,60,0.88)', fg: 'rgba(170,255,200,1)', glow: true }]
+        : [{ label: '1  PICK', bg: 'rgba(60,40,110,0.85)', fg: 'rgba(225,210,255,1)' },
+           { label: '2  VERIFY', bg: 'rgba(20,90,55,0.85)', fg: 'rgba(170,255,200,1)' },
+           { label: '3  GET APPROVED', bg: 'rgba(110,20,70,0.82)', fg: 'rgba(255,175,230,1)', glow: true }]);
+    ctx.save();
+    ctx.font = 'bold 22px KaviaFont, sans-serif';
+    const PAD_X = 18, GAP = 16, R = 20, py = 200, ph = 44;
+    const widths = list.map(p => ctx.measureText(p.label).width + PAD_X * 2);
+    let px = (W - (widths.reduce((a, b) => a + b, 0) + GAP * (list.length - 1))) / 2;
+    list.forEach((p, i) => {
+        ctx.beginPath(); ctx.roundRect(px, py, widths[i], ph, R); ctx.fillStyle = p.bg; ctx.fill();
+        if (p.glow) { ctx.shadowColor = glow + '0.8)'; ctx.shadowBlur = 14; }
+        ctx.fillStyle = p.fg; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(p.label, px + widths[i] / 2, py + ph / 2 + 1);
+        ctx.shadowBlur = 0; px += widths[i] + GAP;
+    });
+    ctx.restore();
     return canvas.encode('png');
 }
 
@@ -255,12 +265,14 @@ async function sendStep(interaction, session, isDeferred = false) {
 // The verification panel (embed + department dropdown + button), built from a saved config or a setup session
 async function buildVerifyPanel(cfg) {
     const guildId = cfg.guildId;
-    const imgBuf = await generateVerifyCard(cfg.guildName).catch(() => null);
+    const hasRanksForCard = cfg.rankCategories?.length > 0;
+    const imgBuf = await generateVerifyCard(cfg.guildName, hasRanksForCard ? {} : {
+        pills: [{ label: 'PRESS VERIFY', bg: 'rgba(20,90,55,0.85)', fg: 'rgba(170,255,200,1)', glow: true }] }).catch(() => null);
     const attachment = imgBuf ? { attachment: imgBuf, name: 'verify.png' } : null;
 
     const verifyEmbed = new EmbedBuilder()
         .setColor(0x7c3aed)
-        .setTitle('✅ Verification')
+        .setTitle(`✅ Verify — ${cfg.guildName || 'Kavià Café'}`.slice(0, 256))
         .setDescription(cfg.embedDescription || 'Click the button below to verify yourself in this server.')
         .setImage(attachment ? 'attachment://verify.png' : null)
         .setFooter({ text: 'Kavià Café' });
@@ -270,7 +282,9 @@ async function buildVerifyPanel(cfg) {
 
     // Build instructions note
     const methodNote = {
-        button: hasRanks ? '> Pick your department below, then click **Verify**.' : '> Click the button below to verify yourself.',
+        button: hasRanks
+            ? '**How it works**\n> **1.** Pick your department in the dropdown below\n> **2.** Press **✅ Verify** and enter your Roblox username\n> **3.** That department\'s leads approve you, and you get your role 🎉'
+            : '> Press **✅ Verify** below to get access.',
         slash:  hasRanks ? '> Pick your department below, then run **/verify**.' : '> Run **/verify** to verify yourself.',
         dm:     hasRanks ? '> Pick your department below, then click **Start Verification**.' : '> Click the button below — the bot will DM you a few questions.',
         format: hasRanks
@@ -290,8 +304,9 @@ async function buildVerifyPanel(cfg) {
         components.push(new ActionRowBuilder().addComponents(
             new StringSelectMenuBuilder()
                 .setCustomId(`verify_pick_rank_${guildId}`)
-                .setPlaceholder('Pick your department...')
-                .addOptions(cfg.rankCategories.map(c => ({ label: c.name, value: c.roleId })))
+                .setPlaceholder('🏢 Pick your department…')
+                .addOptions(cfg.rankCategories.map(c => ({ label: c.name.slice(0, 100), value: c.roleId, emoji: '🏢',
+                    description: c.approverRoleId ? 'Your department\'s leads approve your request' : 'Staff approve your request' })))
         ));
     }
 
@@ -473,7 +488,7 @@ async function doVerify(interaction, config, client, rankRoleId = null) {
     }
 
     // Send card to user
-    const imgBuf = await generateVerifyCard(config.guildName).catch(() => null);
+    const imgBuf = await generateVerifyCard(config.guildName, { mode: 'verified' }).catch(() => null);
     const payload = {
         content: `✅ You've been verified in **${config.guildName}**!`,
         ...(imgBuf ? { files: [{ attachment: imgBuf, name: 'verified.png' }] } : {})
@@ -1325,7 +1340,7 @@ async function handleVerificationInteraction(interaction, client) {
         // DM the user
         try {
             const target = await client.users.fetch(req.userId);
-            const imgBuf = isApprove ? await generateVerifyCard(config.guildName).catch(() => null) : null;
+            const imgBuf = isApprove ? await generateVerifyCard(config.guildName, { mode: 'verified' }).catch(() => null) : null;
             await target.send({
                 content: isApprove
                     ? `✅ Your verification in **${config.guildName}** has been **approved**!`
