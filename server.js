@@ -235,6 +235,59 @@ function createServer(client) {
         }
     });
 
+    // ========== TRAINING DROP-OFF ENDPOINT ==========
+    // The Training Center calls this when a trainee leaves partway, or fails the quiz and doesn't retry.
+    // Log only: no ranking, DMs or pings. Same x-secret check as /training.
+    const TRAINING_STEPS = { 1: 'Welcome', 2: 'Kitchen', 3: 'Customers', 4: 'Quiz' };
+    const recentDropoffs = new Map(); // userId -> time of the last drop-off we posted
+    app.post('/training/dropoff', (req, res) => {
+        if (req.headers['x-secret'] !== EXPRESS_SECRET) {
+            return res.status(401).json({ ok: false, error: 'Unauthorized' });
+        }
+        const b = req.body || {};
+        const userId = String(b.userId ?? '').trim();
+        if (!/^\d+$/.test(userId)) return res.status(400).json({ ok: false, error: 'Missing or invalid userId' });
+
+        // Same user again within 2 minutes → only the first one is posted
+        const now = Date.now();
+        for (const [id, t] of recentDropoffs) if (now - t > 2 * 60 * 1000) recentDropoffs.delete(id);
+        const isDuplicate = recentDropoffs.has(userId);
+        if (!isDuplicate) recentDropoffs.set(userId, now);
+
+        // Answer right away — the game doesn't wait on the post
+        res.status(200).json({ ok: true });
+        if (isDuplicate) return;
+
+        (async () => {
+            if (!TRAINING_LOG_CHANNEL) return console.error('[/training/dropoff] TRAINING_LOG_CHANNEL not set');
+            const username = String(b.username || 'Unknown').slice(0, 50);
+            const displayName = String(b.displayName || username).slice(0, 50);
+            const step = Number(b.step);
+            const stepName = String(b.stepName || TRAINING_STEPS[step] || 'Unknown').slice(0, 50);
+            const stoppedAt = Number.isInteger(step) && step >= 1 && step <= 4 ? `Step ${step} of 4 · ${stepName}` : stepName;
+            const show = v => (v === null || v === undefined || v === '' ? '—' : String(v));
+            const minutes = Number(b.minutesIn);
+
+            const embed = new EmbedBuilder()
+                .setTitle('Training drop-off')
+                .setColor(0xE67E22)
+                .addFields(
+                    { name: 'Trainee', value: `[${displayName} (@${username})](https://www.roblox.com/users/${userId}/profile)`, inline: false },
+                    { name: 'Stopped at', value: stoppedAt, inline: true },
+                    { name: 'Reason', value: show(b.reason).slice(0, 200), inline: true },
+                    { name: 'Time in training', value: Number.isFinite(minutes) ? `${minutes} min` : '—', inline: true },
+                    { name: 'Drink attempts', value: show(b.drinkAttempts), inline: true },
+                    { name: 'Troll attempts', value: show(b.trollAttempts), inline: true }
+                )
+                .setFooter({ text: 'Progress is saved for 24 hours, so they can rejoin and pick up where they left off' })
+                .setTimestamp();
+
+            const logChannel = await client.channels.fetch(TRAINING_LOG_CHANNEL);
+            if (!logChannel?.isTextBased()) return console.error('[/training/dropoff] log channel not found');
+            await logChannel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+        })().catch(err => console.error('[/training/dropoff] failed to post:', err.message));
+    });
+
     // ========== XP AUTO-PROMOTION ENDPOINT ==========
     app.post('/staff-promote', async (req, res) => {
         try {
