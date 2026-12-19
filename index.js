@@ -6857,6 +6857,8 @@ client.once('clientReady', async () => {
     require('./commands/verification').refreshAllVerifyPanels(client)
         .then(n => console.log(`✅ Verification panels refreshed: ${n}`))
         .catch(err => console.error('[verify panels] refresh failed:', err.message));
+    // Keep the Beta Testing roster message in sync with the Beta Tester role (Kavià Café Development server)
+    try { require('./utils/betaRoster').setupBetaRoster(client); } catch (err) { console.error('[beta roster] setup failed:', err.message); }
 
     // Keep the application queues' "waiting Xh" times fresh
     const refreshAllAppQueues = async () => {
