@@ -654,14 +654,20 @@ async function handleRankButton(interaction, client) {
             await interaction.editReply({ content: `✅ Successfully ranked **${username}** to ${rankLabel}!` });
             console.log(`✅ Ranked ${username} (${userId}) to rank ${rankId}`);
         } else {
+            // Keep a Retry button on the log (e.g. after updating an expired Roblox cookie) and count the tries
+            const prevStatus = oldEmbed.fields?.[isInterview ? 5 : 3]?.value || '';
+            const tries = (parseInt(prevStatus.match(/\((\d+) tr/)?.[1] || '0', 10) || 0) + 1;
             const updatedEmbed = EmbedBuilder.from(oldEmbed)
                 .setColor(0xE74C3C)
                 .spliceFields(isInterview ? 5 : 3, 1, {
                     name: '🏷️ Ranking Status',
-                    value: `❌ Ranking failed — attempted by ${interaction.user.tag}`,
+                    value: `❌ Ranking failed (${tries} tr${tries === 1 ? 'y' : 'ies'}) — last tried by ${interaction.user.tag}\nIf the bot's Roblox cookie expired, update it in Railway, then press **Retry Rank**.`,
                     inline: false
                 });
-            await interaction.message.edit({ embeds: [updatedEmbed], components: [new ActionRowBuilder().addComponents(robloxProfileButton(userId))] });
+            const retryRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId(interaction.customId).setLabel('Retry Rank').setEmoji('🔁').setStyle(ButtonStyle.Primary),
+                robloxProfileButton(userId));
+            await interaction.message.edit({ embeds: [updatedEmbed], components: [retryRow] });
             await interaction.editReply({ content: `❌ Failed to rank **${username}**. They may not be in the group or the bot lacks permission.` });
         }
 
