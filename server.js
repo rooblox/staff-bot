@@ -81,7 +81,8 @@ function createServer(client) {
     // ========== INTERVIEW RESULT ENDPOINT ==========
     app.post('/interview', async (req, res) => {
         try {
-            const { secret, username, userId, score, totalQuestions, duration, result, groupRole } = req.body;
+            const { secret, username, userId, score, totalQuestions, duration, result, groupRole,
+                displayName, accountAge, missed, avgAnswerSecs, timedOut, joinedGroupDuringInterview } = req.body;
 
             if (secret !== EXPRESS_SECRET) {
                 return res.status(401).json({ success: false, error: 'Unauthorized' });
@@ -105,15 +106,27 @@ function createServer(client) {
                 .setTitle('📋 Kavià Café Interview Log')
                 .setColor(color)
                 .addFields(
-                    { name: '👤 Applicant', value: `${username} (\`${userId}\`)`, inline: false },
+                    { name: '👤 Applicant', value: `[${username}](https://www.roblox.com/users/${userId}/profile)${displayName && displayName !== username ? ` (${displayName})` : ''} \`${userId}\``, inline: false },
                     { name: '📊 Result', value: statusText, inline: true },
                     { name: '📝 Score', value: `${score} / ${totalQuestions || 10}`, inline: true },
-                    { name: '⏱️ Duration', value: `${duration} seconds`, inline: true },
+                    { name: '⏱️ Duration', value: `${Math.floor((duration || 0) / 60)}m ${(duration || 0) % 60}s`, inline: true },
                     { name: '🎮 Group Rank', value: groupRole || 'Not in group / Unknown', inline: true },
                     { name: '🏷️ Ranking Status', value: rankingStatus, inline: false }
                 )
                 .setFooter({ text: 'Kavià Café Interview System • Automated Log' })
                 .setTimestamp();
+
+            // Extra detail from the game (only shown when sent)
+            const extra = [];
+            if (Number.isFinite(accountAge)) extra.push({ name: '📅 Account Age', value: `${accountAge} days${accountAge < 30 ? ' ⚠️ new account' : ''}`, inline: true });
+            if (Number.isFinite(avgAnswerSecs)) extra.push({ name: '⌛ Avg per Answer', value: `${avgAnswerSecs}s${avgAnswerSecs < 3 ? ' ⚠️ very fast' : ''}`, inline: true });
+            if (timedOut > 0) extra.push({ name: '⏰ Unanswered', value: `${timedOut} question${timedOut === 1 ? '' : 's'} timed out`, inline: true });
+            if (joinedGroupDuringInterview) extra.push({ name: '👥 Group', value: 'Joined the group during the interview', inline: true });
+            if (Array.isArray(missed)) {
+                const lines = missed.slice(0, 10).map(m => `**Q${m.q}.** ${String(m.question || '').slice(0, 70)}\n> Picked: ${String(m.picked || '?').slice(0, 60)} · ✅ ${String(m.answer || '?').slice(0, 60)}`);
+                extra.push({ name: `❌ Missed Questions (${missed.length})`, value: lines.length ? lines.join('\n').slice(0, 1024) : 'None 🎉', inline: false });
+            }
+            if (extra.length) embed.addFields(extra.slice(0, 15));
 
             const logChannel = await client.channels.fetch(INTERVIEW_LOG_CHANNEL);
             if (!logChannel?.isTextBased()) {
@@ -121,17 +134,16 @@ function createServer(client) {
             }
 
             if (auto?.ok || auto?.skip) embed.setColor(auto.ok ? 0x2ECC71 : 0x5865F2);
+            // Rank button only when it still needs doing by hand; Roblox profile link always
+            const row = new ActionRowBuilder();
             if (isPassed && !auto?.ok && !auto?.skip) {
-                const row = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                        .setCustomId(`rank_interview_${userId}_${username}`)
-                        .setLabel('🎮 Rank User')
-                        .setStyle(ButtonStyle.Success)
-                );
-                await logChannel.send({ embeds: [embed], components: [row] });
-            } else {
-                await logChannel.send({ embeds: [embed] });
+                row.addComponents(new ButtonBuilder()
+                    .setCustomId(`rank_interview_${userId}_${username}`)
+                    .setLabel('🎮 Rank User')
+                    .setStyle(ButtonStyle.Success));
             }
+            row.addComponents(robloxProfileButton(userId));
+            await logChannel.send({ embeds: [embed], components: [row] });
 
             // Tell the game what happened so it can show the player and send them on
             // nextStep: 'training' = they're a Trainee now → Training Center · 'cafe' = back to the café
@@ -203,17 +215,16 @@ function createServer(client) {
             }
 
             if (auto?.skip) embed.setColor(0x5865F2);
+            // Rank button only when it still needs doing by hand; Roblox profile link always
+            const row = new ActionRowBuilder();
             if (passed && !auto?.ok && !auto?.skip) {
-                const row = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                        .setCustomId(`rank_training_${userId}_${username}`)
-                        .setLabel('🎮 Rank to Junior Barista')
-                        .setStyle(ButtonStyle.Success)
-                );
-                await logChannel.send({ embeds: [embed], components: [row] });
-            } else {
-                await logChannel.send({ embeds: [embed] });
+                row.addComponents(new ButtonBuilder()
+                    .setCustomId(`rank_training_${userId}_${username}`)
+                    .setLabel('🎮 Rank to Junior Barista')
+                    .setStyle(ButtonStyle.Success));
             }
+            row.addComponents(robloxProfileButton(userId));
+            await logChannel.send({ embeds: [embed], components: [row] });
 
             return res.status(200).json({ success: true, ranked: !!auto?.ok, alreadyRanked: !!auto?.skip,
                 currentRank: auto?.ok ? 'Junior Barista' : (auto?.current?.name || null) });
@@ -592,6 +603,12 @@ if (action === 'ready') {
     return app;
 }
 
+// Grey link button to the player's Roblox profile (shown on interview + training logs)
+function robloxProfileButton(userId) {
+    return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Roblox Profile').setEmoji('👤')
+        .setURL(`https://www.roblox.com/users/${userId}/profile`);
+}
+
 // ========== RANK BUTTON HANDLER ==========
 async function handleRankButton(interaction, client) {
     const isInterview = interaction.customId.startsWith('rank_interview_');
@@ -633,7 +650,7 @@ async function handleRankButton(interaction, client) {
                     value: `✅ Ranked to **${rankLabel}** by ${interaction.user.tag}`,
                     inline: false
                 });
-            await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
+            await interaction.message.edit({ embeds: [updatedEmbed], components: [new ActionRowBuilder().addComponents(robloxProfileButton(userId))] });
             await interaction.editReply({ content: `✅ Successfully ranked **${username}** to ${rankLabel}!` });
             console.log(`✅ Ranked ${username} (${userId}) to rank ${rankId}`);
         } else {
@@ -644,7 +661,7 @@ async function handleRankButton(interaction, client) {
                     value: `❌ Ranking failed — attempted by ${interaction.user.tag}`,
                     inline: false
                 });
-            await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
+            await interaction.message.edit({ embeds: [updatedEmbed], components: [new ActionRowBuilder().addComponents(robloxProfileButton(userId))] });
             await interaction.editReply({ content: `❌ Failed to rank **${username}**. They may not be in the group or the bot lacks permission.` });
         }
 
