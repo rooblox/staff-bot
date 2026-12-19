@@ -223,22 +223,40 @@ function generateCaseId() {
     return `KC-${result}`;
 }
 
+// Tickets whose channel was deleted by hand (not closed with the bot) stay "open" in the database
+// and inflate the panel's counts. Close those records. Only a real "Unknown Channel" error counts —
+// a Discord hiccup never closes anything.
+async function closeOrphanTickets(serverId = null) {
+    const q = { status: { $in: ['open', 'claimed'] } };
+    if (serverId) q.serverId = serverId;
+    const open = await Ticket.find(q).catch(() => []);
+    let closed = 0;
+    for (const t of open) {
+        if (!t.channelId) continue;
+        const gone = await client.channels.fetch(t.channelId).then(() => false).catch(err => err?.code === 10003);
+        if (gone) { await Ticket.updateOne({ _id: t._id }, { status: 'closed', closedAt: new Date() }); closed++; }
+    }
+    if (closed) console.log(`[tickets] Closed ${closed} ticket record(s) whose channel was deleted`);
+    return closed;
+}
+
 async function updatePanelWorkload(panel, guild) {
     try {
+        await closeOrphanTickets(guild.id).catch(() => {});
         const channel = await guild.channels.fetch(panel.channelId).catch(() => null);
         if (!channel) return;
         const msg = await channel.messages.fetch(panel.messageId).catch(() => null);
         if (!msg) return;
         const workloadData = await Promise.all(panel.categories.map(async (c) => {
             const count = await Ticket.countDocuments({ serverId: guild.id, category: c.name, status: { $in: ['open', 'claimed'] } });
-            const pct = Math.round((count / 5) * 100);
-            return `• **${c.emoji ? c.emoji + ' ' : ''}${c.name}:** Available \`${count}/5\` (${pct}%)`;
+            const load = count === 0 ? '🟢 Free' : count <= 2 ? '🟢 Quiet' : count <= 4 ? '🟡 Busy' : '🔴 Very busy';
+            return `• **${c.emoji ? c.emoji + ' ' : ''}${c.name}:** \`${count} open\` · ${load}`;
         }));
         const oldEmbed = msg.embeds[0];
         const newEmbed = EmbedBuilder.from(oldEmbed).spliceFields(0, 1, {
             name: '📊 Ticket Utilization',
             value: `Here you can see the current workload of our tickets.\n\n${workloadData.join('\n')}`
-        });
+        }).setTimestamp();
 
         const components = [];
         if (panel.categories.length > 0) {
@@ -1439,13 +1457,51 @@ async function canRankInGroup(client, userId) {
     }
     return false;
 }
+// Passed but not in the Roblox group → tell the applicant (their ticket, else DMs) with a Join button
+async function sendJoinGroupNudge(client, sub) {
+    const payload = {
+        content: `<@${sub.userId}>`, allowedMentions: { users: [sub.userId] },
+        embeds: [new EmbedBuilder().setColor(0xf1c40f).setTitle('👥 One more step: join the Roblox group')
+            .setDescription(`Congrats on passing **${sub.formName}**! 🎉\n\nTo get your rank, **${sub.roblox.username}** needs to join the **Kavià Café** Roblox group. Press the button below and join. Staff are told automatically as soon as you're in.`)],
+        components: [new ActionRowBuilder().addComponents(joinGroupButton())],
+    };
+    const ticketCh = sub.ticketChannelId ? await client.channels.fetch(sub.ticketChannelId).catch(() => null) : null;
+    if (ticketCh?.isTextBased()) { if (await ticketCh.send(payload).catch(() => null)) return true; }
+    const user = await client.users.fetch(sub.userId).catch(() => null);
+    return !!(user && await user.send({ ...payload, content: null }).catch(() => null));
+}
+
+// Every 15 min: did any accepted applicant join the group? → post in the app channel with a Rank button
+async function checkAcceptedGroupJoins(client) {
+    const { AppSubmission } = require('./db');
+    const waiting = await AppSubmission.find({ waitingGroupJoin: true, status: 'passed' }).catch(() => []);
+    for (const sub of waiting) {
+        if (Date.now() - new Date(sub.waitingGroupSince || 0).getTime() > 14 * 86400000) {
+            await AppSubmission.updateOne({ _id: sub._id }, { waitingGroupJoin: false }); continue; // gave up after 2 weeks
+        }
+        const g = await checkKaviaGroup(sub.roblox?.id);
+        if (!g?.inGroup) continue;
+        await AppSubmission.updateOne({ _id: sub._id }, { waitingGroupJoin: false });
+        const ch = await client.channels.fetch(sub.logChannelId).catch(() => null);
+        if (!ch?.isTextBased()) continue;
+        const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`app_rankoffer_${sub._id}`).setLabel('Rank them').setEmoji('🎮').setStyle(ButtonStyle.Success));
+        if (mid) row.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Their application').setEmoji('📋')
+            .setURL(`https://discord.com/channels/${ch.guildId}/${sub.logChannelId}/${mid}`));
+        await ch.send({ embeds: [new EmbedBuilder().setColor(0x57f287).setTitle('👥 Joined the Roblox group')
+            .setDescription(`<@${sub.userId}> (**${sub.roblox.username}**) was accepted for **${sub.formName}**${sub.number ? ` (#${sub.number})` : ''} and has now joined the group (**${g.rank}**). Ready to be ranked.`)],
+            components: [row] }).catch(() => {});
+    }
+}
+
 async function buildRankOffer(client, sub, staffId) {
     if (!sub.roblox?.id) return null;
     const { getGroupRanks, getUserRankInGroup } = require('./commands/roblox');
     const groupId = process.env.ROBLOX_MAIN_GROUP || ROBLOX_GROUP_ID;
     const [current, ranks] = await Promise.all([getUserRankInGroup(groupId, sub.roblox.id), getGroupRanks(groupId)]);
     const who = `**${sub.roblox.username}**`;
-    if (!current) return { content: `🎮 ${who} isn't in the Roblox group yet, so they can't be ranked. Rank them with \`/changerank\` once they join.` };
+    if (!current) return { content: `🎮 ${who} isn't in the Roblox group yet, so they can't be ranked yet. When they join, I'll post in the application channel with a **🎮 Rank them** button.` };
     if (!(await canRankInGroup(client, staffId))) return { content: `🎮 ${who} is **${current.name}** in the Roblox group. You don't have ranking permission — ask someone who does to rank them.` };
     const options = ranks.sort((a, b) => a.rank - b.rank).slice(0, 25).map(r => ({
         label: r.name.slice(0, 100), value: String(r.id), description: r.id === current.id ? 'Their current rank' : undefined,
@@ -5010,6 +5066,15 @@ if (interaction.customId.startsWith('dmreply_')) {
             return;
         }
 
+        // ── Accepted applicant joined the group → open the rank picker ──
+        if (interaction.customId.startsWith('app_rankoffer_')) {
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findById(interaction.customId.replace('app_rankoffer_', '')).catch(() => null);
+            if (!sub) return interaction.reply({ content: '❌ Application not found.', flags: 64 });
+            await interaction.deferReply({ flags: 64 });
+            const offer = await buildRankOffer(client, sub, interaction.user.id).catch(() => null);
+            return interaction.editReply(offer || { content: '❌ Couldn\'t load the group ranks — try again, or use `/changerank`.' });
+        }
         // ── Rank on accept: skip ──
         if (interaction.customId.startsWith('app_rankskip_')) {
             return interaction.update({ content: "👍 Okay, they weren't ranked. You can always use `/changerank` later.", components: [] });
@@ -6275,11 +6340,15 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                     vars: { userId: sub.userId, username: sub.userTag, form: sub.formName, reason, groupName: appResult.getGroupName(form, sub.answers), ...appResult.staffVars(interaction) },
                 });
 
-                // Accepted but still not in the Roblox group? Let staff know
+                // Accepted but not in the Roblox group yet → send them a Join button, and watch for them joining
                 let groupWarn = '';
                 if (accepting && sub.roblox?.id) {
                     const g = await checkKaviaGroup(sub.roblox.id);
-                    if (g && !g.inGroup) groupWarn = `\n⚠️ Heads up: **${sub.roblox.username}** still isn't in the Kavià Café Roblox group. Remind them to join: ${KAVIA_GROUP_URL}`;
+                    if (g && !g.inGroup) {
+                        const sent = await sendJoinGroupNudge(client, sub);
+                        await AppSubmission.updateOne({ _id: sub._id }, { waitingGroupJoin: true, waitingGroupSince: new Date() });
+                        groupWarn = `\n👥 **${sub.roblox.username}** isn't in the Kavià Café Roblox group yet. ${sent ? 'They were sent a **Join the group** button' : 'I couldn\'t message them a Join button (DMs closed), so remind them'} — I'll post in this channel when they join so they can be ranked.`;
+                    }
                 }
 
                 await interaction.editReply({ content:
@@ -6803,13 +6872,29 @@ client.once('clientReady', async () => {
     setInterval(refreshAllAppQueues, 30 * 60 * 1000);
 
     // Tickets: inactivity pings + "needing attention" board, every hour (restart-safe)
-    const ticketSweep = async () => { await require('./commands/strike').checkUnacknowledged(client).catch(err => console.error('[discipline ack]', err.message)); await checkTicketInactivity().catch(err => console.error('[ticket sweep]', err.message)); await refreshTicketBoards().catch(err => console.error('[ticket board]', err.message)); };
+    const ticketSweep = async () => {
+        await closeOrphanTickets().catch(err => console.error('[ticket orphans]', err.message));
+        for (const panel of await TicketPanel.find({}).catch(() => [])) {
+            const g = await client.guilds.fetch(panel.serverId).catch(() => null);
+            if (g) await updatePanelWorkload(panel, g).catch(() => {});
+        }
+        await require('./commands/strike').checkUnacknowledged(client).catch(err => console.error('[discipline ack]', err.message)); await checkTicketInactivity().catch(err => console.error('[ticket sweep]', err.message)); await refreshTicketBoards().catch(err => console.error('[ticket board]', err.message)); };
     setTimeout(ticketSweep, 60 * 1000);
+    // A ticket channel deleted by hand → close its record and update the panel right away
+    client.on('channelDelete', async (ch) => {
+        try {
+            const t = await Ticket.findOneAndUpdate({ channelId: ch.id, status: { $in: ['open', 'claimed'] } }, { status: 'closed', closedAt: new Date() });
+            if (!t) return;
+            const panel = await TicketPanel.findOne({ serverId: t.serverId });
+            if (panel && ch.guild) await updatePanelWorkload(panel, ch.guild);
+        } catch (err) { console.error('[ticket channelDelete]', err.message); }
+    });
     setInterval(ticketSweep, 60 * 60 * 1000);
 
     // Session requests nobody accepted → DM ownership (checked every 10 minutes)
     setTimeout(() => checkUnacceptedSessions().catch(() => {}), 90 * 1000);
     setInterval(() => checkUnacceptedSessions().catch(err => console.error('[session alert]', err.message)), 10 * 60 * 1000);
+    setInterval(() => checkAcceptedGroupJoins(client).catch(err => console.error('[group join watch]', err.message)), 15 * 60 * 1000);
     setInterval(checkAppAutoClose, 60 * 1000);
 
     // Session schedule reminders (24h / 12h / 10min DM reminders for claimed slots)

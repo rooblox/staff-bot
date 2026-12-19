@@ -9,7 +9,9 @@ const WEEKLY_BOARD_CHANNEL = process.env.WEEKLY_BOARD_CHANNEL || '';
 const EXPRESS_SECRET = process.env.EXPRESS_SECRET || 'kavia_secret_2026';
 const GROUP_ID = '13827902';
 const TRAINEE_RANK_ID = 105241068;
-const BARISTA_RANK_ID = process.env.BARISTA_RANK_ID || 0;
+const BARISTA_RANK_ID = process.env.BARISTA_RANK_ID || 105241076;
+// Auto-rank when someone passes (set AUTO_RANK=off in Railway to go back to staff pressing the button)
+const AUTO_RANK = (process.env.AUTO_RANK || 'on').toLowerCase() !== 'off';
 const REQUIRED_ROLE_ID = process.env.RANKING_REQUIRED_ROLE || '1434976120687558667';
 const MAIN_GUILD_ID = '1370892833182974035';
 
@@ -43,6 +45,28 @@ async function postPromoteLog(client, { userId, username, displayName, fromRank,
     }
 }
 
+// Rank someone automatically after they pass, with safety checks.
+// Returns { ok, status } — status is the line shown in the log's "Ranking Status" field.
+// rule 'below'  → only rank if their current group rank is BELOW the target (interview → Trainee)
+// rule 'exact'  → only rank if they're currently exactly fromRoleId (training: Trainee → Barista)
+async function autoRank({ userId, toRoleId, toLabel, rule, fromRoleId }) {
+    const { getUserRankInGroup, getGroupRanks, setRank } = require('./commands/roblox');
+    const current = await getUserRankInGroup(GROUP_ID, userId).catch(() => null);
+    if (!current) return { ok: false, status: '⚠️ Not in the Kavià Café group (or Roblox didn\'t answer). Have them join, then press **Rank User**.' };
+    if (rule === 'exact' && current.id !== Number(fromRoleId)) {
+        return { ok: false, skip: true, current, status: `ℹ️ Not auto-ranked — they're **${current.name}**, not Trainee. Rank them by hand if needed.` };
+    }
+    if (rule === 'below') {
+        const roles = await getGroupRanks(GROUP_ID).catch(() => []);
+        const target = roles.find(r => r.id === Number(toRoleId));
+        if (!target) return { ok: false, status: '⚠️ Couldn\'t check the group ranks. Press **Rank User**.' };
+        if (current.rank >= target.rank) return { ok: false, skip: true, current, status: `ℹ️ No change — they're already **${current.name}** (${toLabel} or higher).` };
+    }
+    const ok = await setRank(GROUP_ID, userId, Number(toRoleId)).catch(() => false);
+    return ok ? { ok: true, current, status: `✅ Auto-ranked from **${current.name}** to **${toLabel}**` }
+              : { ok: false, current, status: '⚠️ Auto-rank failed (bot may lack permission). Press **Rank User** to try again.' };
+}
+
 function createServer(client) {
     const app = express();
     app.use(express.json());
@@ -70,7 +94,12 @@ function createServer(client) {
             const isPassed = result === 'pass';
             const color = isPassed ? 0x2ECC71 : 0xE74C3C;
             const statusText = isPassed ? '✅ PASSED' : '❌ FAILED';
-            const rankingStatus = isPassed ? '⏳ Awaiting Manual Rank' : '❌ Not Eligible';
+            let rankingStatus = isPassed ? '⏳ Awaiting Manual Rank' : '❌ Not Eligible';
+            let auto = null;
+            if (isPassed && AUTO_RANK) {
+                auto = await autoRank({ userId, toRoleId: TRAINEE_RANK_ID, toLabel: 'Trainee', rule: 'below' });
+                rankingStatus = auto.status;
+            }
 
             const embed = new EmbedBuilder()
                 .setTitle('📋 Kavià Café Interview Log')
@@ -91,7 +120,8 @@ function createServer(client) {
                 return res.status(500).json({ success: false, error: 'Log channel not found' });
             }
 
-            if (isPassed) {
+            if (auto?.ok || auto?.skip) embed.setColor(auto.ok ? 0x2ECC71 : 0x5865F2);
+            if (isPassed && !auto?.ok && !auto?.skip) {
                 const row = new ActionRowBuilder().addComponents(
                     new ButtonBuilder()
                         .setCustomId(`rank_interview_${userId}_${username}`)
@@ -103,7 +133,11 @@ function createServer(client) {
                 await logChannel.send({ embeds: [embed] });
             }
 
-            return res.status(200).json({ success: true });
+            // Tell the game what happened so it can show the player and send them on
+            // nextStep: 'training' = they're a Trainee now → Training Center · 'cafe' = back to the café
+            const isTrainee = auto?.ok || auto?.current?.id === TRAINEE_RANK_ID;
+            return res.status(200).json({ success: true, ranked: !!auto?.ok, alreadyRanked: !!auto?.skip,
+                currentRank: auto?.ok ? 'Trainee' : (auto?.current?.name || null), nextStep: isPassed && isTrainee ? 'training' : 'cafe' });
 
         } catch (err) {
             console.error('Error handling interview result:', err);
@@ -127,7 +161,12 @@ function createServer(client) {
 
             const color = passed ? 0x2ECC71 : 0xE74C3C;
             const statusText = passed ? '✅ PASSED' : '❌ FAILED';
-            const rankingStatus = passed ? '⏳ Awaiting Rank' : '❌ Not Eligible';
+            let rankingStatus = passed ? '⏳ Awaiting Rank' : '❌ Not Eligible';
+            let auto = null;
+            if (passed && AUTO_RANK && Number(BARISTA_RANK_ID)) {
+                auto = await autoRank({ userId, toRoleId: BARISTA_RANK_ID, toLabel: 'Barista', rule: 'exact', fromRoleId: TRAINEE_RANK_ID });
+                rankingStatus = auto.status;
+            }
 
             const embed = new EmbedBuilder()
                 .setTitle('☕  Kavià Café Training Log')
@@ -151,7 +190,8 @@ function createServer(client) {
                 return res.status(500).json({ success: false, error: 'Training log channel not found' });
             }
 
-            if (passed) {
+            if (auto?.skip) embed.setColor(0x5865F2);
+            if (passed && !auto?.ok && !auto?.skip) {
                 const row = new ActionRowBuilder().addComponents(
                     new ButtonBuilder()
                         .setCustomId(`rank_training_${userId}_${username}`)
@@ -163,7 +203,8 @@ function createServer(client) {
                 await logChannel.send({ embeds: [embed] });
             }
 
-            return res.status(200).json({ success: true });
+            return res.status(200).json({ success: true, ranked: !!auto?.ok, alreadyRanked: !!auto?.skip,
+                currentRank: auto?.ok ? 'Barista' : (auto?.current?.name || null) });
 
         } catch (err) {
             console.error('Error handling training result:', err);
