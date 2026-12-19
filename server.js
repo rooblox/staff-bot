@@ -164,7 +164,7 @@ function createServer(client) {
             let rankingStatus = passed ? '⏳ Awaiting Rank' : '❌ Not Eligible';
             let auto = null;
             if (passed && AUTO_RANK && Number(BARISTA_RANK_ID)) {
-                auto = await autoRank({ userId, toRoleId: BARISTA_RANK_ID, toLabel: 'Barista', rule: 'exact', fromRoleId: TRAINEE_RANK_ID });
+                auto = await autoRank({ userId, toRoleId: BARISTA_RANK_ID, toLabel: 'Junior Barista', rule: 'exact', fromRoleId: TRAINEE_RANK_ID });
                 rankingStatus = auto.status;
             }
 
@@ -195,7 +195,7 @@ function createServer(client) {
                 const row = new ActionRowBuilder().addComponents(
                     new ButtonBuilder()
                         .setCustomId(`rank_training_${userId}_${username}`)
-                        .setLabel('🎮 Rank to Barista')
+                        .setLabel('🎮 Rank to Junior Barista')
                         .setStyle(ButtonStyle.Success)
                 );
                 await logChannel.send({ embeds: [embed], components: [row] });
@@ -204,7 +204,7 @@ function createServer(client) {
             }
 
             return res.status(200).json({ success: true, ranked: !!auto?.ok, alreadyRanked: !!auto?.skip,
-                currentRank: auto?.ok ? 'Barista' : (auto?.current?.name || null) });
+                currentRank: auto?.ok ? 'Junior Barista' : (auto?.current?.name || null) });
 
         } catch (err) {
             console.error('Error handling training result:', err);
@@ -588,7 +588,7 @@ async function handleRankButton(interaction, client) {
 
     const prefix        = isInterview ? 'rank_interview_' : 'rank_training_';
     const rankId        = isInterview ? TRAINEE_RANK_ID : parseInt(BARISTA_RANK_ID);
-    const rankLabel     = isInterview ? 'Trainee (Awaiting Training)' : 'Barista';
+    const rankLabel     = isInterview ? 'Trainee' : 'Junior Barista';
     const withoutPrefix = interaction.customId.replace(prefix, '');
     const firstUnderscore = withoutPrefix.indexOf('_');
     const userId   = withoutPrefix.substring(0, firstUnderscore);
