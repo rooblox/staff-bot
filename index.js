@@ -1298,7 +1298,10 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
         embed.setDescription(`**${pending.length}** application${pending.length === 1 ? '' : 's'} waiting for a decision` +
             (old ? ` · ⚠️ **${old}** waiting over a day` : '') +
             '\nPick one in the **dropdown** to Pass or Decline it right here, or click a button to read it first.');
+        let embedChars = 400; // title + description + footer, roughly — Discord's cap is 6000 for the whole embed
         for (const [formName, subs] of [...byForm.entries()].slice(0, 25)) {
+            const budget = Math.min(1024, 5600 - embedChars - 300);
+            if (budget < 120) break;
             const lines = [];
             let used = 0, shown = 0;
             for (const s of subs) {
@@ -1307,25 +1310,36 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
                 const link = mid ? ` · [Open](https://discord.com/channels/${ch.guildId}/${channelId}/${mid})` : '';
                 const extra = [s.claimedByTag ? `👀 ${String(s.claimedByTag).replace(/#0$/, '')}` : '', appVotesText(s)].filter(Boolean).join(' · ');
                 const line = `${waited > 24 * 3600000 ? '⚠️' : '🟡'} ${s.number ? `\`#${s.number}\` ` : ''}<@${s.userId}> · ${fmtWaiting(waited)}${extra ? ` · ${extra}` : ''}${link}`;
-                if (used + line.length + 30 > 1024) break;
+                if (used + line.length + 60 > budget) break;
                 lines.push(line); used += line.length + 1; shown++;
             }
-            if (shown < subs.length) lines.push(`…and **${subs.length - shown}** more`);
-            embed.addFields({ name: `${formName} — ${subs.length} waiting`.slice(0, 256), value: lines.join('\n') });
+            if (shown < subs.length) lines.push(`…and **${subs.length - shown}** more — all in the dropdowns below`);
+            const value = lines.join('\n');
+            embed.addFields({ name: `${formName} — ${subs.length} waiting`.slice(0, 256), value });
+            embedChars += value.length + formName.length + 30;
         }
     }
 
-    // One button per waiting app (oldest first, Discord allows 25)
+    // Every waiting app is always in a dropdown: 25 per dropdown, up to 5 dropdowns (125 apps).
+    // Rows left over hold "open it" buttons for the oldest ones.
     const components = [];
-    // Row 1: pick any waiting application → Pass / Decline right there (works even if its old post has no buttons)
-    if (pending.length) components.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
-        .setCustomId(`appq_pick_${channelId}`).setPlaceholder('✍️ Pass or Decline an application…')
-        .addOptions(pending.slice(0, 25).map(s => ({
-            label: `${s.number ? `#${s.number} ` : ''}${s.formName} · ${String(s.userTag || 'applicant').replace(/#0$/, '')}`.slice(0, 100),
-            description: `${s.status === 'pending' ? 'Waiting' : 'In a ticket'} · ${fmtWaiting(now - new Date(s.submittedAt).getTime())}`,
-            value: String(s._id),
-        })))));
-    const btns = pending.slice(0, 20).map(s => {
+    const groups = [];
+    for (let i = 0; i < Math.min(pending.length, 125); i += 25) groups.push(pending.slice(i, i + 25));
+    groups.forEach((group, k) => {
+        const first = group[0], last = group[group.length - 1];
+        const range = groups.length > 1 ? ` (${first.number ? `#${first.number}` : k * 25 + 1}–${last.number ? `#${last.number}` : k * 25 + group.length})` : '';
+        components.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+            .setCustomId(`appq_pick_${channelId}${k ? `_${k}` : ''}`)
+            .setPlaceholder(`✍️ Pass or Decline an application${range}…`.slice(0, 150))
+            .addOptions(group.map(s => ({
+                label: `${s.number ? `#${s.number} ` : ''}${s.formName} · ${String(s.userTag || 'applicant').replace(/#0$/, '')}`.slice(0, 100),
+                description: `${s.status === 'pending' ? 'Waiting' : 'In a ticket'} · ${fmtWaiting(now - new Date(s.submittedAt).getTime())}`,
+                value: String(s._id),
+                emoji: now - new Date(s.submittedAt).getTime() > 24 * 3600000 ? '⚠️' : '🟡',
+            })))));
+    });
+    const btnSlots = (5 - components.length) * 5;
+    const btns = pending.slice(0, btnSlots).map(s => {
         const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
         if (!mid) return null;
         const waited = now - new Date(s.submittedAt).getTime();
@@ -1337,7 +1351,8 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
             .setEmoji(waited > 24 * 3600000 ? '⚠️' : '🟡');
     }).filter(Boolean);
     for (let i = 0; i < btns.length; i += 5) components.push(new ActionRowBuilder().addComponents(...btns.slice(i, i + 5)));
-    if (pending.length > 20) embed.setFooter({ text: `Buttons show the 20 oldest — ${pending.length - 20} more listed above · oldest first` });
+    if (pending.length > btns.length) embed.setFooter({ text: `Oldest first · every app is in the dropdown${groups.length > 1 ? 's' : ''} — picking one also gives you a 📋 Read it link` });
+    if (pending.length > 125) embed.addFields({ name: '⚠️ Over 125 waiting', value: `Only the oldest 125 fit in the dropdowns — clear some and the rest show up.` });
 
     let msg = board?.messageId ? await ch.messages.fetch(board.messageId).catch(() => null) : null;
     if (msg && moveToBottom) {
