@@ -222,18 +222,11 @@ async function sendStep(interaction, session, isDeferred = false) {
             new ButtonBuilder().setCustomId(`vsetup_skipranks_${interaction.user.id}`).setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary)
         )];
 
-    } else if (step === 'pick_rank_approvers') {
+    } else if (step === 'pick_dept_settings') {
         const cats = session.rankCategories || [];
-        const todo = cats.map((c, i) => ({ c, i })).filter(x => !x.c.approverRoleId).slice(0, 4);
-        const done = cats.filter(c => c.approverRoleId).map(c => `• **${c.name}** → approved by <@&${c.approverRoleId}>`).join('\n');
-        embed = stepEmbed('Department Approvers', 'Who should approve each department? Their request pings **only that role**, and only that role (or anyone ranked above it) can approve it.\n\nPick a role for each, or press **Done** — departments without one use the general approver/notify role.' +
-            (done ? `\n\n**Set so far:**\n${done}` : ''));
-        components = [
-            ...todo.map(({ c, i }) => new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
-                .setCustomId(`vsel_rankapprover${i}_${interaction.user.id}`).setPlaceholder(`Who approves ${c.name}?`.slice(0, 150)).setMinValues(1).setMaxValues(1))),
-            new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vsetup_approversdone_${interaction.user.id}`)
-                .setLabel(todo.length ? 'Done (skip the rest)' : '✅ Done').setStyle(todo.length ? ButtonStyle.Secondary : ButtonStyle.Success)),
-        ];
+        const queue = cats.map((_, j) => j);
+        const p = deptScreen(cats, session.deptIndex ?? 0, interaction.user.id, 's', queue);
+        embed = p.embeds[0]; components = p.components;
 
     } else if (step === 'pick_notify_role') {
         embed = stepEmbed('Optional: Notify Role', 'Should a role be pinged when someone verifies or submits a request? Pick it from the list, or skip.');
@@ -306,7 +299,7 @@ async function buildVerifyPanel(cfg) {
                 .setCustomId(`verify_pick_rank_${guildId}`)
                 .setPlaceholder('🏢 Pick your department…')
                 .addOptions(cfg.rankCategories.map(c => ({ label: c.name.slice(0, 100), value: c.roleId, emoji: '🏢',
-                    description: c.approverRoleId ? 'Your department\'s leads approve your request' : 'Staff approve your request' })))
+                    description: deptApprovers(c).length ? 'Your department\'s leads approve your request' : 'Staff approve your request' })))
         ));
     }
 
@@ -363,7 +356,7 @@ function verifyEditMenu(config, userId, note = '') {
             { name: '👥 Role everyone gets', value: config.roleIds?.length ? config.roleIds.map(r => `<@&${r}>`).join(', ') : '*None*', inline: true },
             { name: '📍 Panel channel', value: config.channelId ? `<#${config.channelId}>` : '—', inline: true },
             { name: `🏢 Departments (${cats.length})`, value: cats.length
-                ? cats.map(c => `• **${c.name}** → <@&${c.roleId}>${c.approverRoleId ? ` · approved by <@&${c.approverRoleId}>` : ' · *general approvers*'}`).join('\n').slice(0, 1024)
+                ? cats.map(c => `• **${c.name}** → <@&${c.roleId}>\n  ${deptSummary(c)}`).join('\n').slice(0, 1024)
                 : '*None — members just press Verify*' });
     const rows = [
         new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`vsel_edadd_${userId}`)
@@ -371,7 +364,7 @@ function verifyEditMenu(config, userId, note = '') {
     ];
     if (cats.length) {
         const opts = cats.slice(0, 25).map((c, i) => ({ label: c.name.slice(0, 100), value: String(i) }));
-        rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`vsetup_edappr_${userId}`).setPlaceholder('👥 Change who approves a department…').addOptions(opts)));
+        rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`vsetup_edappr_${userId}`).setPlaceholder('⚙️ Department settings (channel, pings, who accepts)…').addOptions(opts)));
         rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`vsetup_edremove_${userId}`).setPlaceholder('➖ Remove a department…').addOptions(opts)));
     }
     rows.push(new ActionRowBuilder().addComponents(
@@ -381,18 +374,77 @@ function verifyEditMenu(config, userId, note = '') {
     return { content: note || null, embeds: [embed], components: rows };
 }
 
-function approverPicker(config, idxs, userId) {
-    const cats = config.rankCategories || [];
-    return {
-        content: null,
-        embeds: [new EmbedBuilder().setColor(0x7c3aed).setTitle('👥 Who approves these departments?')
-            .setDescription('Their requests ping **only** that role, and only that role (or anyone ranked above) can approve them.')],
-        components: [
-            ...idxs.slice(0, 4).map(i => new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
-                .setCustomId(`vsel_edappr${i}_${userId}`).setPlaceholder(`Who approves ${cats[i]?.name}?`.slice(0, 150)).setMinValues(1).setMaxValues(1))),
-            new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`vsetup_edback_${userId}`).setLabel('⬅️ Back').setStyle(ButtonStyle.Secondary)),
-        ],
-    };
+// ── Per-department settings: where requests go, who's pinged, who can accept/deny ──
+function deptApprovers(d) {
+    const a = (d?.approverRoleIds || []).filter(Boolean);
+    return a.length ? a : (d?.approverRoleId ? [d.approverRoleId] : []);
+}
+function deptPings(d) {
+    if (d?.pingNone) return [];
+    const p = (d?.pingRoleIds || []).filter(Boolean);
+    return p.length ? p : deptApprovers(d);
+}
+function deptOf(config, roleId) {
+    return roleId ? (config.rankCategories || []).find(c => c.roleId === roleId) || null : null;
+}
+function deptSummary(d) {
+    const appr = deptApprovers(d);
+    const pings = deptPings(d);
+    return `📥 ${d.reviewChannelId ? `<#${d.reviewChannelId}>` : '*shared #verify-requests*'} · 🔔 ${d.pingNone ? '*nobody*' : pings.length ? pings.map(r => `<@&${r}>`).join(' ') : '*general*'} · ✅ ${appr.length ? appr.map(r => `<@&${r}>`).join(' ') : '*general approvers*'}`;
+}
+
+// mode: 's' = first-time setup (session), 'e' = editing a saved setup
+function deptScreen(cats, i, userId, mode, queue = []) {
+    const d = cats[i];
+    const pos = queue.indexOf(i);
+    const isLast = pos === -1 || pos === queue.length - 1;
+    const appr = deptApprovers(d);
+    const embed = new EmbedBuilder().setColor(0x7c3aed)
+        .setTitle(`🏢 ${d.name}${queue.length > 1 ? ` (${pos + 1} of ${queue.length})` : ''}`.slice(0, 256))
+        .setDescription(`Set up how **${d.name}** verifications work. Use the 3 menus, then press **${isLast ? 'Done' : 'Next'}**.`)
+        .addFields(
+            { name: '📥 Requests go to', value: d.reviewChannelId ? `<#${d.reviewChannelId}>` : '*Not picked — the shared #verify-requests channel*' },
+            { name: '🔔 Pinged on a new request', value: d.pingNone ? '*Nobody*' : (d.pingRoleIds?.length ? d.pingRoleIds.map(r => `<@&${r}>`).join(' ') : (appr.length ? `*Same as who accepts*` : '*The general notify role*')) },
+            { name: '✅ Can accept / deny', value: appr.length ? `${appr.map(r => `<@&${r}>`).join(' ')} *(or anyone ranked above)*` : '*Not picked — the general approvers*' });
+    const chSel = new ChannelSelectMenuBuilder().setCustomId(`vsel_dept_ch_${mode}_${i}_${userId}`)
+        .setPlaceholder(`📥 Which channel should ${d.name} requests go to?`.slice(0, 150))
+        .addChannelTypes(ChannelType.GuildText).setMinValues(0).setMaxValues(1);
+    if (d.reviewChannelId) chSel.setDefaultChannels(d.reviewChannelId);
+    const pingSel = new RoleSelectMenuBuilder().setCustomId(`vsel_dept_ping_${mode}_${i}_${userId}`)
+        .setPlaceholder('🔔 Which roles get pinged? (clear it = nobody)').setMinValues(0).setMaxValues(5);
+    if (d.pingRoleIds?.length) pingSel.setDefaultRoles(...d.pingRoleIds.slice(0, 5));
+    const apprSel = new RoleSelectMenuBuilder().setCustomId(`vsel_dept_appr_${mode}_${i}_${userId}`)
+        .setPlaceholder('✅ Which roles can accept / deny?').setMinValues(1).setMaxValues(5);
+    if (appr.length) apprSel.setDefaultRoles(...appr.slice(0, 5));
+    const prev = pos > 0 ? cats[queue[pos - 1]] : null;
+    const buttons = [new ButtonBuilder().setCustomId(`vsetup_dnext_${mode}_${i}_${userId}`)
+        .setLabel(isLast ? '✅ Done' : 'Next ➡️').setStyle(isLast ? ButtonStyle.Success : ButtonStyle.Primary)];
+    if (prev) buttons.push(new ButtonBuilder().setCustomId(`vsetup_dcopy_${mode}_${i}_${userId}`)
+        .setLabel(`📋 Same as ${prev.name}`.slice(0, 80)).setStyle(ButtonStyle.Secondary));
+    if (mode === 'e') buttons.push(new ButtonBuilder().setCustomId(`vsetup_edback_${userId}`).setLabel('⬅️ Back').setStyle(ButtonStyle.Secondary));
+    return { content: null, embeds: [embed], components: [
+        new ActionRowBuilder().addComponents(chSel),
+        new ActionRowBuilder().addComponents(pingSel),
+        new ActionRowBuilder().addComponents(apprSel),
+        new ActionRowBuilder().addComponents(...buttons)] };
+}
+
+// Make sure the roles that handle a department can actually see its channel
+async function ensureDeptAccess(ch, roleIds) {
+    for (const rid of [...new Set(roleIds.filter(Boolean))]) {
+        if (ch.permissionsFor?.(rid)?.has(PermissionFlagsBits.ViewChannel)) continue;
+        await ch.permissionOverwrites?.edit(rid, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true }).catch(() => {});
+    }
+}
+
+// Which channel a request goes to: the department's own channel, else the shared one
+async function getRequestChannel(client, config, rankRoleId) {
+    const d = deptOf(config, rankRoleId);
+    if (d?.reviewChannelId) {
+        const ch = await client.channels.fetch(d.reviewChannelId).catch(() => null);
+        if (ch?.isTextBased?.()) { await ensureDeptAccess(ch, [...deptApprovers(d), ...deptPings(d)]); return ch; }
+    }
+    return ensureReviewChannel(client, config);
 }
 
 async function finishSetup(interaction, session, client) {
@@ -500,7 +552,7 @@ async function doVerify(interaction, config, client, rankRoleId = null) {
 }
 
 // Send a pending verification request to the review channel for staff approval
-async function sendApprovalRequest(client, config, userId, userTag, guildId, answers, interaction, rankName = null, rankRoleId = null, robloxLine = null) {
+async function sendApprovalRequest(client, config, userId, userTag, guildId, answers, interaction, rankName = null, rankRoleId = null, robloxLine = null, extra = {}) {
     const { VerifyRequest } = db();
 
     const req = await VerifyRequest.create({
@@ -516,12 +568,22 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
         createdAt: new Date()
     });
 
-    const reviewCh = await client.channels.fetch(config.reviewChannelId).catch(() => null);
+    const reviewCh = await getRequestChannel(client, config, rankRoleId);
     if (!reviewCh) return;
+    if (reviewCh.id !== req.reviewChannelId) await VerifyRequest.updateOne({ _id: req._id }, { reviewChannelId: reviewCh.id }).catch(() => {});
 
     let desc = `**User:** <@${userId}> (${userTag})\n**Server:** ${config.guildName}`;
     if (rankName) desc += `\n**Selected Rank:** ${rankName}`;
     if (robloxLine) desc += `\n**Roblox:** ${robloxLine}`;
+    if (extra.invitedBy) {
+        // Try to match "vee" to a member so staff can click them
+        const g = client.guilds.cache.get(guildId);
+        const q = extra.invitedBy.replace(/^@/, '').toLowerCase();
+        const idHit = extra.invitedBy.match(/(\d{17,20})/)?.[1];
+        const found = g ? (idHit ? g.members.cache.get(idHit) : null) || [...((await g.members.search({ query: q.slice(0, 32), limit: 5 }).catch(() => null))?.values() || [])].find(m =>
+            [m.user.username, m.displayName, m.user.globalName].filter(Boolean).some(n => n.toLowerCase() === q)) : null;
+        desc += `\n**Invited by:** ${found ? `${found} (${found.user.username})` : extra.invitedBy.slice(0, 80)}`;
+    }
 
     const embed = new EmbedBuilder()
         .setColor(0xf59e0b)
@@ -529,6 +591,12 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
         .setDescription(desc)
         .setFooter({ text: `Request ID: ${req._id}` })
         .setTimestamp();
+
+    if (extra.proof) {
+        embed.addFields({ name: '📎 Proof', value: extra.proof.slice(0, 1024) });
+        const img = extra.proof.match(/https?:\/\/\S+\.(png|jpe?g|gif|webp)(\?\S*)?/i)?.[0];
+        if (img) embed.setImage(img);
+    }
 
     if (answers && answers.length) {
         const fields = config.method === 'dm'
@@ -543,13 +611,14 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
     );
 
     // Ping: that department's approver if it has one, otherwise the general approver + notify role
-    const deptApprover = rankRoleId ? config.rankCategories?.find(c => c.roleId === rankRoleId)?.approverRoleId : null;
-    const pings = deptApprover ? `<@&${deptApprover}>` : [
+    const dept = deptOf(config, rankRoleId);
+    const deptAppr = deptApprovers(dept);
+    const pings = dept && (deptAppr.length || dept.pingNone || dept.pingRoleIds?.length) ? deptPings(dept).map(r => `<@&${r}>`).join(' ') : [
         config.approvalRoleId ? `<@&${config.approvalRoleId}>` : '',
         config.notifyRoleId && config.notifyRoleId !== config.approvalRoleId ? `<@&${config.notifyRoleId}>` : ''
     ].filter(Boolean).join(' ');
-    if (deptApprover) embed.addFields({ name: '👥 Approved by', value: `<@&${deptApprover}> (or anyone ranked above)` });
-    await reviewCh.send({ content: pings || undefined, embeds: [embed], components: [row] });
+    if (deptAppr.length) embed.addFields({ name: '👥 Can accept / deny', value: `${deptAppr.map(r => `<@&${r}>`).join(' ')} (or anyone ranked above)` });
+    await reviewCh.send({ content: pings || undefined, embeds: [embed], components: [row], allowedMentions: { roles: (pings.match(/\d{17,20}/g) || []) } });
 
     // Acknowledge to user
     if (interaction) {
@@ -568,7 +637,7 @@ async function ensureReviewChannel(client, config) {
         const ch = await client.channels.fetch(config.reviewChannelId).catch(() => null);
         if (ch) {
             // Make sure every department's approvers can see it (added later = no access yet)
-            for (const rid of (config.rankCategories || []).map(c => c.approverRoleId).filter(Boolean)) {
+            for (const rid of (config.rankCategories || []).filter(c => !c.reviewChannelId).flatMap(deptApprovers)) {
                 if (!ch.permissionOverwrites?.cache.has(rid)) await ch.permissionOverwrites.edit(rid, { ViewChannel: true, SendMessages: true }).catch(() => {});
             }
             return ch;
@@ -581,7 +650,7 @@ async function ensureReviewChannel(client, config) {
         { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
         { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks] },
     ];
-    for (const rid of [config.approvalRoleId, config.notifyRoleId, ...(config.rankCategories || []).map(c => c.approverRoleId)]) {
+    for (const rid of [config.approvalRoleId, config.notifyRoleId, ...(config.rankCategories || []).filter(c => !c.reviewChannelId).flatMap(deptApprovers)]) {
         if (rid && guild.roles.cache.has(rid) && !overwrites.some(o => o.id === rid)) overwrites.push({ id: rid, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] });
     }
     const ch = await guild.channels.create({
@@ -640,15 +709,21 @@ function robloxStaffLine(rbx) {
 }
 
 function robloxUsernameModal(guildId) {
-    return new ModalBuilder().setCustomId(`verify_rbxmodal_${guildId}`).setTitle('Your Roblox Account').addComponents(
+    return new ModalBuilder().setCustomId(`verify_rbxmodal_${guildId}`).setTitle('Verify').addComponents(
         new ActionRowBuilder().addComponents(new TextInputBuilder()
             .setCustomId('roblox_username').setLabel('Your Roblox username (not display name)')
-            .setStyle(TextInputStyle.Short).setMinLength(3).setMaxLength(60).setRequired(true))
+            .setStyle(TextInputStyle.Short).setMinLength(3).setMaxLength(60).setRequired(true)),
+        new ActionRowBuilder().addComponents(new TextInputBuilder()
+            .setCustomId('invited_by').setLabel('Who invited you? (optional)')
+            .setPlaceholder('Their Discord name, e.g. vee').setStyle(TextInputStyle.Short).setMaxLength(80).setRequired(false)),
+        new ActionRowBuilder().addComponents(new TextInputBuilder()
+            .setCustomId('proof').setLabel('Proof (optional) — screenshot link or note')
+            .setPlaceholder('Paste a link to a screenshot, or explain who can confirm you').setStyle(TextInputStyle.Paragraph).setMaxLength(500).setRequired(false))
     );
 }
 
 // interaction must already be deferred (ephemeral)
-async function requestRankApproval(interaction, config, client, rankPick, rbx = null) {
+async function requestRankApproval(interaction, config, client, rankPick, rbx = null, extra = {}) {
     const { VerifyRequest } = db();
     const member = interaction.member;
     if (config.roleIds.every(r => member.roles.cache.has(r)) && member.roles.cache.has(rankPick.rankRoleId)) {
@@ -658,11 +733,11 @@ async function requestRankApproval(interaction, config, client, rankPick, rbx = 
     if (existing) {
         return interaction.editReply({ content: `⏳ You already have a verification waiting for staff${existing.rankName ? ` (**${existing.rankName}**)` : ''}. You'll get a DM once it's handled.` });
     }
-    const reviewCh = await ensureReviewChannel(client, config);
+    const reviewCh = await getRequestChannel(client, config, rankPick.rankRoleId);
     if (!reviewCh) {
         return interaction.editReply({ content: '❌ Verification requests can\'t be sent right now. Please contact a staff member.' });
     }
-    await sendApprovalRequest(client, config, interaction.user.id, interaction.user.tag, config.guildId, [], null, rankPick.rankName, rankPick.rankRoleId, robloxStaffLine(rbx));
+    await sendApprovalRequest(client, config, interaction.user.id, interaction.user.tag, config.guildId, [], null, rankPick.rankName, rankPick.rankRoleId, robloxStaffLine(rbx), extra);
     const notInGroup = rbx?.inGroup === false;
     return interaction.editReply({
         content: `📋 Your request to verify as **${rankPick.rankName}** has been sent to staff. You'll get a DM once it's approved.` +
@@ -819,7 +894,12 @@ async function handleVerificationInteraction(interaction, client) {
             await refreshVerifyPanel(client, config);
             return interaction.update(verifyEditMenu(config, userId, gone ? `🗑️ Removed **${gone.name}**. The panel is updated.` : ''));
         }
-        if (action === 'appr') return interaction.update(approverPicker(config, [Number(interaction.values[0])], userId));
+        if (action === 'appr') {
+            const i = Number(interaction.values[0]);
+            session.deptQueue = [i];
+            pendingSetups.set(userId, session);
+            return interaction.update(deptScreen(config.rankCategories, i, userId, 'e', [i]));
+        }
         return false;
     }
 
@@ -829,33 +909,54 @@ async function handleVerificationInteraction(interaction, client) {
         const what = id.slice(5, -(userId.length + 1));
         const v = interaction.values || [];
         let note = '';
-        if (session.editing && (what === 'edadd' || what.startsWith('edappr'))) {
+        const dsel = what.match(/^dept_(ch|ping|appr)_(s|e)_(\d+)$/);
+        if (dsel) {
+            const [, field, mode, idxStr] = dsel; const i = Number(idxStr);
+            const config = mode === 'e' ? await VerifyConfig.findOne({ guildId: session.guildId }) : null;
+            if (mode === 'e' && !config) return interaction.update({ content: '❌ Verification isn\'t set up anymore.', embeds: [], components: [] });
+            const cats = mode === 'e' ? config.rankCategories : (session.rankCategories || []);
+            const d = cats[i];
+            if (!d) return interaction.reply({ content: '❌ That department is gone.', flags: 64 });
+            let warn = '';
+            if (field === 'ch') {
+                d.reviewChannelId = v[0] || null;
+                const ch = v[0] ? interaction.guild.channels.cache.get(v[0]) : null;
+                const me = interaction.guild.members.me;
+                if (ch && me && !ch.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks]))
+                    warn = `⚠️ I can't post in <#${v[0]}> — give the bot **View Channel**, **Send Messages** and **Embed Links** there.`;
+            } else if (field === 'ping') {
+                d.pingRoleIds = v; d.pingNone = v.length === 0;
+            } else {
+                d.approverRoleIds = v; d.approverRoleId = v[0] || null;
+            }
+            if (d.reviewChannelId) {
+                const ch = interaction.guild.channels.cache.get(d.reviewChannelId);
+                if (ch) await ensureDeptAccess(ch, [...deptApprovers(d), ...deptPings(d)]);
+            }
+            if (mode === 'e') { config.markModified('rankCategories'); await config.save(); await refreshVerifyPanel(client, config, { postIfMissing: false }); }
+            else pendingSetups.set(userId, session);
+            const queue = mode === 'e' ? (session.deptQueue || [i]) : cats.map((_, j) => j);
+            await interaction.update(deptScreen(cats, i, userId, mode, queue));
+            if (warn) await interaction.followUp({ content: warn, flags: 64 }).catch(() => {});
+            return;
+        }
+        if (session.editing && what === 'edadd') {
             const config = await VerifyConfig.findOne({ guildId: session.guildId });
             if (!config) return interaction.update({ content: '❌ Verification isn\'t set up anymore.', embeds: [], components: [] });
             config.rankCategories = config.rankCategories || [];
-            if (what === 'edadd') {
-                const added = [];
-                for (const rid of v) {
-                    if (config.rankCategories.some(c => c.roleId === rid) || config.rankCategories.length >= 25) continue;
-                    config.rankCategories.push({ name: interaction.guild.roles.cache.get(rid)?.name || 'Department', roleId: rid });
-                    added.push(config.rankCategories.length - 1);
-                }
-                await config.save();
-                await refreshVerifyPanel(client, config);
-                if (!added.length) return interaction.update(verifyEditMenu(config, userId, 'Those are already departments.'));
-                await interaction.update(approverPicker(config, added, userId));
-                return interaction.followUp({ content: `✅ Added **${added.map(i => config.rankCategories[i].name).join('**, **')}** to the panel. Now pick who approves ${added.length > 1 ? 'them' : 'it'} (or press Back to use the general approvers).`, flags: 64 });
+            const added = [];
+            for (const rid of v) {
+                if (config.rankCategories.some(c => c.roleId === rid) || config.rankCategories.length >= 25) continue;
+                config.rankCategories.push({ name: interaction.guild.roles.cache.get(rid)?.name || 'Department', roleId: rid });
+                added.push(config.rankCategories.length - 1);
             }
-            const i = Number(what.replace('edappr', ''));
-            if (config.rankCategories[i]) config.rankCategories[i].approverRoleId = v[0];
-            config.markModified('rankCategories');
             await config.save();
-            if (config.reviewChannelId) {
-                const rc = await client.channels.fetch(config.reviewChannelId).catch(() => null);
-                if (rc && !rc.permissionOverwrites?.cache.has(v[0])) await rc.permissionOverwrites.edit(v[0], { ViewChannel: true, SendMessages: true }).catch(() => {});
-            }
-            const left = config.rankCategories.map((c, j) => j).filter(j => !config.rankCategories[j].approverRoleId && j !== i);
-            return interaction.update(verifyEditMenu(config, userId, `✅ **${config.rankCategories[i]?.name}** requests now go to <@&${v[0]}>.`));
+            await refreshVerifyPanel(client, config);
+            if (!added.length) return interaction.update(verifyEditMenu(config, userId, 'Those are already departments.'));
+            session.deptQueue = added;
+            pendingSetups.set(userId, session);
+            await interaction.update(deptScreen(config.rankCategories, added[0], userId, 'e', added));
+            return interaction.followUp({ content: `✅ Added **${added.map(i => config.rankCategories[i].name).join('**, **')}** to the panel. Now set where their requests go and who handles them.`, flags: 64 });
         }
         if (what === 'roles') {
             session.roleIds = v;
@@ -888,13 +989,6 @@ async function handleVerificationInteraction(interaction, client) {
             session.rankCategories = session.rankCategories.slice(0, 25);
             session.step = 'pick_rank_categories';
             note = `✅ Ranks: ${session.rankCategories.map(c => c.name).join(', ')}`;
-        } else if (what.startsWith('rankapprover')) {
-            const i = Number(what.replace('rankapprover', ''));
-            const cat = session.rankCategories?.[i];
-            if (cat) cat.approverRoleId = v[0];
-            const left = (session.rankCategories || []).filter(c => !c.approverRoleId).length;
-            session.step = left ? 'pick_rank_approvers' : 'pick_notify_role';
-            note = `✅ **${cat?.name}** requests → <@&${v[0]}>${left ? '' : '\nAll departments have approvers!'}`;
         } else if (what === 'notify') {
             session.notifyRoleId = v[0];
             session.step = 'pick_embed_desc';
@@ -1010,7 +1104,8 @@ async function handleVerificationInteraction(interaction, client) {
         if (id === `vsetup_skipranks_${userId}`) session.rankCategories = [];
         if (!session.roleIds?.length && !session.rankCategories?.length)
             return interaction.reply({ content: '⚠️ You skipped the shared role, so pick at least one department role — otherwise verifying wouldn\'t give anything.', flags: 64 });
-        session.step = session.rankCategories?.length ? 'pick_rank_approvers' : 'pick_notify_role';
+        session.step = session.rankCategories?.length ? 'pick_dept_settings' : 'pick_notify_role';
+        session.deptIndex = 0;
         pendingSetups.set(userId, session);
         return sendStep(interaction, session);
     }
@@ -1025,8 +1120,34 @@ async function handleVerificationInteraction(interaction, client) {
         return interaction.showModal(modal);
     }
 
-    if (id === `vsetup_approversdone_${userId}`) {
-        if (!session) return;
+    // ── Department settings screen: Next / Same as previous ──
+    const dm = id.match(/^vsetup_d(next|copy)_(s|e)_(\d+)_(\d+)$/);
+    if (dm && dm[4] === userId) {
+        if (!session) return interaction.reply({ content: '❌ Session expired. Run `/setup verification` again.', flags: 64 });
+        const [, act, mode, idxStr] = dm; const i = Number(idxStr);
+        const config = mode === 'e' ? await VerifyConfig.findOne({ guildId: session.guildId }) : null;
+        if (mode === 'e' && !config) return interaction.update({ content: '❌ Verification isn\'t set up anymore.', embeds: [], components: [] });
+        const cats = mode === 'e' ? config.rankCategories : (session.rankCategories || []);
+        const queue = mode === 'e' ? (session.deptQueue || [i]) : cats.map((_, j) => j);
+        const pos = queue.indexOf(i);
+        if (!cats[i]) return interaction.update(mode === 'e' ? verifyEditMenu(config, userId) : { content: '❌ That department is gone.', embeds: [], components: [] });
+        if (act === 'copy' && pos > 0) {
+            const src = cats[queue[pos - 1]];
+            Object.assign(cats[i], { reviewChannelId: src.reviewChannelId || null, pingRoleIds: [...(src.pingRoleIds || [])], pingNone: !!src.pingNone,
+                approverRoleIds: deptApprovers(src), approverRoleId: deptApprovers(src)[0] || null });
+            if (mode === 'e') { config.markModified('rankCategories'); await config.save(); } else pendingSetups.set(userId, session);
+            return interaction.update(deptScreen(cats, i, userId, mode, queue));
+        }
+        // Next / Done
+        const next = pos >= 0 && pos < queue.length - 1 ? queue[pos + 1] : null;
+        if (next !== null) {
+            if (mode === 's') { session.deptIndex = next; pendingSetups.set(userId, session); }
+            return interaction.update(deptScreen(cats, next, userId, mode, queue));
+        }
+        if (mode === 'e') {
+            delete session.deptQueue;
+            return interaction.update(verifyEditMenu(config, userId, `✅ Saved:\n${queue.filter(j => cats[j]).map(j => `• **${cats[j].name}** — ${deptSummary(cats[j])}`).join('\n')}`.slice(0, 2000)));
+        }
         session.step = 'pick_notify_role';
         pendingSetups.set(userId, session);
         return sendStep(interaction, session);
@@ -1237,7 +1358,11 @@ async function handleVerificationInteraction(interaction, client) {
         const rbx = await robloxGroupCheck(typed);
         if (!rbx) return interaction.editReply({ content: `❌ I couldn't find a Roblox account called **${typed.slice(0, 40)}**. Check the spelling and press **Verify** again (use your username, not your display name).` });
         pendingRankPick.delete(userId);
-        return requestRankApproval(interaction, config, client, rankPick, rbx);
+        const extra = {
+            invitedBy: (() => { try { return interaction.fields.getTextInputValue('invited_by').trim() || null; } catch { return null; } })(),
+            proof: (() => { try { return interaction.fields.getTextInputValue('proof').trim() || null; } catch { return null; } })(),
+        };
+        return requestRankApproval(interaction, config, client, rankPick, rbx, extra);
     }
 
     // ── DM method — start ─────────────────────────────────────────────────────
@@ -1280,85 +1405,99 @@ async function handleVerificationInteraction(interaction, client) {
     }
 
     // ── Approval buttons ──────────────────────────────────────────────────────
-    if (id.startsWith('verify_approve_') || id.startsWith('verify_deny_')) {
+    // ── Staff: ✅ Approve  /  ❌ Deny (asks for a reason first) ──
+    if (id.startsWith('verify_deny_')) {
+        const reqId = id.replace('verify_deny_', '');
+        return interaction.showModal(new ModalBuilder().setCustomId(`verify_denymodal_${reqId}`).setTitle('Deny verification').addComponents(
+            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('reason').setLabel('Reason (they\'ll see this)')
+                .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(800)
+                .setPlaceholder('e.g. Couldn\'t confirm you\'re on the Media Team — ask your team lead to vouch for you.'))));
+    }
+    if (id.startsWith('verify_approve_') || (interaction.isModalSubmit?.() && id.startsWith('verify_denymodal_'))) {
         const isApprove = id.startsWith('verify_approve_');
-        const reqId = id.replace('verify_approve_', '').replace('verify_deny_', '');
+        const reqId = id.replace('verify_approve_', '').replace('verify_denymodal_', '');
+        const reason = isApprove ? null : interaction.fields.getTextInputValue('reason').trim();
         await interaction.deferUpdate();
         const { VerifyRequest } = db();
         const req = await VerifyRequest.findById(reqId);
         if (!req) return interaction.followUp({ content: '❌ Request not found.', flags: 64 });
-        if (req.status !== 'pending') return interaction.followUp({ content: '⚠️ This request was already handled.', flags: 64 });
+        if (req.status !== 'pending') return interaction.followUp({ content: `⚠️ This request was already **${req.status}**${req.handledByTag ? ` by ${req.handledByTag}` : ''}.`, flags: 64 });
 
         const config = await VerifyConfig.findOne({ guildId: req.guildId });
         if (!config) return interaction.followUp({ content: '❌ Verify config not found.', flags: 64 });
 
         // Check approver: the department's approver role (or anyone ranked above it), else the general approver role
-        const deptApprover = req.rankRoleId ? config.rankCategories?.find(c => c.roleId === req.rankRoleId)?.approverRoleId : null;
+        const deptAppr = deptApprovers(deptOf(config, req.rankRoleId));
         const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.ManageGuild);
-        if (deptApprover && !isAdmin) {
-            const r = interaction.guild.roles.cache.get(deptApprover);
-            const ok = interaction.member.roles.cache.has(deptApprover) || (r && interaction.member.roles.highest.position > r.position);
-            if (!ok) return interaction.followUp({ content: `❌ Only <@&${deptApprover}> (or someone ranked above) can handle **${req.rankName}** requests.`, flags: 64 });
-        } else if (!deptApprover && config.approvalRoleId && !interaction.member.roles.cache.has(config.approvalRoleId) && !isAdmin) {
+        if (deptAppr.length && !isAdmin) {
+            const top = Math.max(...deptAppr.map(r => interaction.guild.roles.cache.get(r)?.position ?? Infinity));
+            const ok = deptAppr.some(r => interaction.member.roles.cache.has(r)) || interaction.member.roles.highest.position > top;
+            if (!ok) return interaction.followUp({ content: `❌ Only ${deptAppr.map(r => `<@&${r}>`).join(' / ')} (or someone ranked above) can handle **${req.rankName}** requests.`, flags: 64 });
+        } else if (!deptAppr.length && config.approvalRoleId && !interaction.member.roles.cache.has(config.approvalRoleId) && !isAdmin) {
             return interaction.followUp({ content: '❌ You don\'t have permission to handle verification requests.', flags: 64 });
+        }
+
+        // Approving someone who already left → say so instead of pretending it worked
+        let member = null;
+        const guild = client.guilds.cache.get(req.guildId);
+        if (isApprove) {
+            member = guild ? await guild.members.fetch(req.userId).catch(() => null) : null;
+            if (!member) return interaction.followUp({ content: `⚠️ <@${req.userId}> isn't in the server anymore, so they can't be given roles. Deny it instead, or wait for them to rejoin.`, flags: 64 });
         }
 
         await VerifyRequest.findByIdAndUpdate(reqId, {
             status: isApprove ? 'approved' : 'denied',
             handledBy: interaction.user.id,
             handledByTag: interaction.user.tag,
-            handledAt: new Date()
+            handledAt: new Date(),
+            ...(reason ? { denyReason: reason } : {}),
         });
 
+        const failed = [];
         if (isApprove) {
-            const guild = client.guilds.cache.get(req.guildId);
-            if (guild) {
-                const member = await guild.members.fetch(req.userId).catch(() => null);
-                if (member) {
-                    for (const rid of config.roleIds) await member.roles.add(rid).catch(() => {});
-                    // Assign rank role if one was selected
-                    if (req.rankRoleId) await member.roles.add(req.rankRoleId).catch(() => {});
-                }
+            for (const rid of [...(config.roleIds || []), ...(req.rankRoleId ? [req.rankRoleId] : [])]) {
+                const ok = await member.roles.add(rid).then(() => true).catch(() => false);
+                if (!ok) failed.push(rid);
             }
         }
 
-        // Log it
-        if (config.logChannelId) {
+        // Update the request message itself (keep all the info, show the result)
+        const orig = interaction.message?.embeds?.[0];
+        const handled = orig ? EmbedBuilder.from(orig) : new EmbedBuilder().setTitle('📋 Verification Request');
+        handled.setColor(isApprove ? 0x22c55e : 0xef4444)
+            .setTitle(isApprove ? '✅ Verification Approved' : '❌ Verification Denied')
+            .addFields({ name: isApprove ? '✅ Approved by' : '❌ Denied by', value: `${interaction.user}${reason ? `\n> ${reason.slice(0, 900)}` : ''}` });
+        if (failed.length) handled.addFields({ name: '⚠️ Couldn\'t give', value: failed.map(r => `<@&${r}>`).join(', ') + '\nMy role is probably below these — move the bot\'s role higher.' });
+        await interaction.editReply({ content: null, embeds: [handled], components: [] }).catch(() => {});
+
+        // Log it (if a separate log channel is set)
+        if (config.logChannelId && config.logChannelId !== interaction.channelId) {
             const logCh = await client.channels.fetch(config.logChannelId).catch(() => null);
             if (logCh) {
-                let logDesc = `**User:** <@${req.userId}> (${req.userTag})\n**By:** ${interaction.user.tag}`;
-                if (req.rankName) logDesc += `\n**Rank:** ${req.rankName}`;
-                const logEmbed = new EmbedBuilder()
+                let logDesc = `**User:** <@${req.userId}> (${req.userTag})\n**By:** ${interaction.user}`;
+                if (req.rankName) logDesc += `\n**Department:** ${req.rankName}`;
+                if (reason) logDesc += `\n**Reason:** ${reason}`;
+                const notifyPing = isApprove && config.notifyRoleId ? `<@&${config.notifyRoleId}>` : undefined;
+                await logCh.send({ content: notifyPing, embeds: [new EmbedBuilder()
                     .setColor(isApprove ? 0x22c55e : 0xef4444)
                     .setTitle(isApprove ? '✅ Verification Approved' : '❌ Verification Denied')
-                    .setDescription(logDesc)
-                    .setTimestamp();
-                // Ping notify role on log
-                const notifyPing = isApprove && config.notifyRoleId ? `<@&${config.notifyRoleId}>` : undefined;
-                await logCh.send({ content: notifyPing, embeds: [logEmbed] });
+                    .setDescription(logDesc).setTimestamp()] }).catch(() => {});
             }
         }
 
-        // DM the user
+        // DM them
+        let dmOk = true;
         try {
             const target = await client.users.fetch(req.userId);
             const imgBuf = isApprove ? await generateVerifyCard(config.guildName, { mode: 'verified' }).catch(() => null) : null;
-            await target.send({
-                content: isApprove
-                    ? `✅ Your verification in **${config.guildName}** has been **approved**!`
-                    : `❌ Your verification in **${config.guildName}** has been **denied**. Please contact a staff member if you have questions.`,
-                ...(imgBuf ? { files: [{ attachment: imgBuf, name: 'verified.png' }] } : {})
-            });
-        } catch { /* DMs closed */ }
+            await target.send(isApprove
+                ? { content: `✅ Your verification in **${config.guildName}** has been **approved**${req.rankName ? ` — welcome to **${req.rankName}**` : ''}! 🎉`,
+                    ...(imgBuf ? { files: [{ attachment: imgBuf, name: 'verified.png' }] } : {}) }
+                : { embeds: [new EmbedBuilder().setColor(0xef4444).setTitle('❌ Verification denied')
+                    .setDescription(`Your verification in **${config.guildName}**${req.rankName ? ` for **${req.rankName}**` : ''} was denied.\n\n> ${reason}\n\nIf you think this is a mistake, fix what's mentioned above and press **Verify** again, or open a ticket.`)] });
+        } catch { dmOk = false; }
 
-        return interaction.editReply({
-            embeds: [new EmbedBuilder()
-                .setColor(isApprove ? 0x22c55e : 0xef4444)
-                .setTitle(isApprove ? '✅ Approved' : '❌ Denied')
-                .setDescription(`Handled by ${interaction.user.tag}`)
-                .setTimestamp()],
-            components: []
-        });
+        return interaction.followUp({ content: `${isApprove ? '✅ Approved' : '❌ Denied'} — ${dmOk ? 'they were DMed.' : 'their DMs are closed, so they weren\'t told.'}${failed.length ? ' ⚠️ Some roles couldn\'t be given (see the request).' : ''}`, flags: 64 });
     }
 
     return false; // not handled

@@ -498,7 +498,8 @@ const verifyConfigSchema = new mongoose.Schema({
     formatStrict:    { type: Boolean, default: false },
     formatFields:    [String],
     // rank categories (optional)
-    rankCategories:  [{ name: String, roleId: String, approverRoleId: String }], // approverRoleId: that department's leads approve it
+    rankCategories:  [{ name: String, roleId: String, approverRoleId: String, // legacy single approver
+        approverRoleIds: [String], pingRoleIds: [String], pingNone: Boolean, reviewChannelId: String }], // per-department: who accepts, who's pinged, where requests go
     // notify role pinged in review channel when someone verifies (optional)
     notifyRoleId:    String,
     panelMessageId:  String,                    // the posted panel (refreshed when departments change)
@@ -518,6 +519,7 @@ const verifyRequestSchema = new mongoose.Schema({
     handledBy:       String,
     handledByTag:    String,
     handledAt:       Date,
+    denyReason:      String,
     reviewChannelId: String,
     logChannelId:    String,
     createdAt:       Date

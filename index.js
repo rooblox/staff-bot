@@ -5279,7 +5279,7 @@ if (interaction.customId.startsWith('dmreply_')) {
 
 
         // ========== VERIFICATION SYSTEM — modals ==========
-        if (interaction.customId?.startsWith('vsetup_modal_') || interaction.customId?.startsWith('verify_rbxmodal_')) {
+        if (interaction.customId?.startsWith('vsetup_modal_') || interaction.customId?.startsWith('verify_rbxmodal_') || interaction.customId?.startsWith('verify_denymodal_')) {
             const handled = await handleVerificationInteraction(interaction, client);
             if (handled !== false) return;
         }
