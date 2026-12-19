@@ -153,7 +153,8 @@ function createServer(client) {
                 return res.status(401).json({ success: false, error: 'Unauthorized' });
             }
 
-            const { userId, username, displayName, passed, score, total } = req.body;
+            const { userId, username, displayName, passed, score, total,
+                totalMinutes, drinkSecs, drinkAttempts, trollCorrect, trollTotal, trollAttempts, missed } = req.body;
 
             if (!username || !userId || score === undefined || passed === undefined) {
                 return res.status(400).json({ success: false, error: 'Missing required fields' });
@@ -177,6 +178,17 @@ function createServer(client) {
                     { name: '📝 Score',    value: `${score} / ${total}`, inline: true },
                     { name: '🏷️ Status',  value: rankingStatus, inline: false }
                 )
+                .setFooter({ text: 'Kavià Café Training Center • Automated Log' })
+                .setTimestamp();
+
+            // Extra detail from the game (only shown when sent)
+            const detail = [];
+            if (Number.isFinite(totalMinutes)) detail.push({ name: '⏱️ Total Time', value: `${totalMinutes} min`, inline: true });
+            if (Number.isFinite(drinkSecs)) detail.push({ name: '☕ Drink', value: `${Math.floor(drinkSecs / 60)}m ${drinkSecs % 60}s${drinkAttempts > 1 ? ` · ${drinkAttempts} tries` : ''}`, inline: true });
+            if (Number.isFinite(trollCorrect)) detail.push({ name: '🛡️ Troll Scenarios', value: `${trollCorrect}/${trollTotal || 2}${trollAttempts > 1 ? ` · ${trollAttempts} tries` : ''}`, inline: true });
+            if (Array.isArray(missed)) detail.push({ name: '❌ Missed Questions', value: missed.length ? missed.map(n => `Q${n}`).join(', ') : 'None 🎉', inline: false });
+            if (detail.length) embed.addFields(detail.slice(0, 10));
+            embed
                 .setFooter({ text: 'Kavià Café Training Center • Automated Log' })
                 .setTimestamp();
 

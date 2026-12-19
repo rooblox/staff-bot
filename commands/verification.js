@@ -25,7 +25,10 @@ const {
     TextInputBuilder,
     TextInputStyle,
     PermissionFlagsBits,
-    ChannelType
+    ChannelType,
+    LabelBuilder,
+    FileUploadBuilder,
+    AttachmentBuilder
 } = require('discord.js');
 
 let _canvas;
@@ -592,10 +595,18 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
         .setFooter({ text: `Request ID: ${req._id}` })
         .setTimestamp();
 
-    if (extra.proof) {
-        embed.addFields({ name: '📎 Proof', value: extra.proof.slice(0, 1024) });
-        const img = extra.proof.match(/https?:\/\/\S+\.(png|jpe?g|gif|webp)(\?\S*)?/i)?.[0];
-        if (img) embed.setImage(img);
+    const proofFiles = await downloadProofFiles(extra.proofFiles);
+    if (extra.proof || proofFiles.length) {
+        const lines = [];
+        if (extra.proof) lines.push(cleanProofText(extra.proof));
+        if (proofFiles.length) lines.push(`📷 ${proofFiles.length} screenshot${proofFiles.length === 1 ? '' : 's'} attached below`);
+        embed.addFields({ name: '📎 Proof', value: lines.join('\n').slice(0, 1024) });
+        const firstImg = proofFiles.find(f => f.isImage);
+        if (firstImg) embed.setImage(`attachment://${firstImg.name}`);
+        else {
+            const img = extra.proof?.match(/https?:\/\/\S+\.(png|jpe?g|gif|webp)(\?\S*)?/i)?.[0];
+            if (img) embed.setImage(img);
+        }
     }
 
     if (answers && answers.length) {
@@ -618,7 +629,8 @@ async function sendApprovalRequest(client, config, userId, userTag, guildId, ans
         config.notifyRoleId && config.notifyRoleId !== config.approvalRoleId ? `<@&${config.notifyRoleId}>` : ''
     ].filter(Boolean).join(' ');
     if (deptAppr.length) embed.addFields({ name: '👥 Can accept / deny', value: `${deptAppr.map(r => `<@&${r}>`).join(' ')} (or anyone ranked above)` });
-    await reviewCh.send({ content: pings || undefined, embeds: [embed], components: [row], allowedMentions: { roles: (pings.match(/\d{17,20}/g) || []) } });
+    await reviewCh.send({ content: pings || undefined, embeds: [embed], components: [row], allowedMentions: { roles: (pings.match(/\d{17,20}/g) || []) },
+        files: proofFiles.map(f => new AttachmentBuilder(f.buffer, { name: f.name })) });
 
     // Acknowledge to user
     if (interaction) {
@@ -709,17 +721,41 @@ function robloxStaffLine(rbx) {
 }
 
 function robloxUsernameModal(guildId) {
-    return new ModalBuilder().setCustomId(`verify_rbxmodal_${guildId}`).setTitle('Verify').addComponents(
-        new ActionRowBuilder().addComponents(new TextInputBuilder()
-            .setCustomId('roblox_username').setLabel('Your Roblox username (not display name)')
-            .setStyle(TextInputStyle.Short).setMinLength(3).setMaxLength(60).setRequired(true)),
-        new ActionRowBuilder().addComponents(new TextInputBuilder()
-            .setCustomId('invited_by').setLabel('Who invited you? (optional)')
-            .setPlaceholder('Their Discord name, e.g. vee').setStyle(TextInputStyle.Short).setMaxLength(80).setRequired(false)),
-        new ActionRowBuilder().addComponents(new TextInputBuilder()
-            .setCustomId('proof').setLabel('Proof (optional) — screenshot link or note')
-            .setPlaceholder('Paste a link to a screenshot, or explain who can confirm you').setStyle(TextInputStyle.Paragraph).setMaxLength(500).setRequired(false))
+    return new ModalBuilder().setCustomId(`verify_rbxmodal_${guildId}`).setTitle('Verify').addLabelComponents(
+        new LabelBuilder().setLabel('Your Roblox username').setDescription('Your username, not your display name')
+            .setTextInputComponent(new TextInputBuilder().setCustomId('roblox_username')
+                .setStyle(TextInputStyle.Short).setMinLength(3).setMaxLength(60).setRequired(true)),
+        new LabelBuilder().setLabel('Who invited you? (optional)')
+            .setTextInputComponent(new TextInputBuilder().setCustomId('invited_by')
+                .setPlaceholder('Their Discord name, e.g. vee').setStyle(TextInputStyle.Short).setMaxLength(80).setRequired(false)),
+        new LabelBuilder().setLabel('Proof screenshot (optional)').setDescription('Upload a screenshot straight from your phone or PC')
+            .setFileUploadComponent(new FileUploadBuilder().setCustomId('proof_file').setRequired(false).setMinValues(0).setMaxValues(3)),
+        new LabelBuilder().setLabel('Proof note (optional)').setDescription('Or explain who can confirm you')
+            .setTextInputComponent(new TextInputBuilder().setCustomId('proof')
+                .setPlaceholder('e.g. "I was a tester in the old server, ask Vee"').setStyle(TextInputStyle.Paragraph).setMaxLength(500).setRequired(false))
     );
+}
+
+// Discord message/channel links show as "#unknown" when staff can't see that channel (another server, or someone's DMs).
+// Turn them into a labelled link instead.
+function cleanProofText(text) {
+    return String(text).replace(/https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+|@me)\/(\d+)(?:\/(\d+))?/gi,
+        (url, g, c, m) => `[🔗 Discord ${m ? 'message' : 'channel'} link](${url})${g === '@me' ? ' *(in their DMs — staff can\'t open it)*' : ''}`);
+}
+
+// Modal uploads are temporary links → download them so they can be re-posted with the request (they'd expire otherwise)
+async function downloadProofFiles(files) {
+    const out = [];
+    for (const [i, f] of (files || []).slice(0, 3).entries()) {
+        try {
+            if (f.size && f.size > 8 * 1024 * 1024) continue;
+            const r = await fetch(f.url);
+            if (!r.ok) continue;
+            const ext = (f.name?.match(/\.(png|jpe?g|gif|webp|mp4|mov)$/i)?.[0] || '.png').toLowerCase();
+            out.push({ buffer: Buffer.from(await r.arrayBuffer()), name: `proof_${i + 1}${ext}`, isImage: /\.(png|jpe?g|gif|webp)$/.test(ext) });
+        } catch { /* skip that file */ }
+    }
+    return out;
 }
 
 // interaction must already be deferred (ephemeral)
@@ -1361,6 +1397,7 @@ async function handleVerificationInteraction(interaction, client) {
         const extra = {
             invitedBy: (() => { try { return interaction.fields.getTextInputValue('invited_by').trim() || null; } catch { return null; } })(),
             proof: (() => { try { return interaction.fields.getTextInputValue('proof').trim() || null; } catch { return null; } })(),
+            proofFiles: (() => { try { return [...(interaction.fields.getUploadedFiles('proof_file', false)?.values() || [])].map(a => ({ url: a.url, name: a.name, size: a.size })); } catch { return []; } })(),
         };
         return requestRankApproval(interaction, config, client, rankPick, rbx, extra);
     }
