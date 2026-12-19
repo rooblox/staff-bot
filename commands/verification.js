@@ -333,7 +333,7 @@ async function buildVerifyPanel(cfg) {
 // ─────────────────────────────────────────────────────────────
 // EDIT an existing setup (add/remove departments, approvers, text) without starting over
 // ─────────────────────────────────────────────────────────────
-async function refreshVerifyPanel(client, config) {
+async function refreshVerifyPanel(client, config, { postIfMissing = true } = {}) {
     const ch = config.channelId ? await client.channels.fetch(config.channelId).catch(() => null) : null;
     if (!ch?.isTextBased()) return false;
     const cfg = { ...(config.toObject ? config.toObject() : config), guildId: config.guildId };
@@ -346,8 +346,10 @@ async function refreshVerifyPanel(client, config) {
     }
     if (msg) {
         await msg.edit({ ...payload, attachments: [] }).catch(() => {});
-    } else {
+    } else if (postIfMissing) {
         msg = await ch.send(payload).catch(() => null);
+    } else {
+        return false;
     }
     if (msg) { const { VerifyConfig } = db(); await VerifyConfig.updateOne({ guildId: config.guildId }, { panelMessageId: msg.id }); }
     return !!msg;
@@ -1450,6 +1452,16 @@ module.exports = {
     commands: [setupVerificationCommand, verifyCommand],
     // Main interaction handler
     handleVerificationInteraction,
+    // Redraw every server's verification panel (used on startup so panels always have the latest look)
+    async refreshAllVerifyPanels(client) {
+        const { VerifyConfig } = db();
+        let n = 0;
+        for (const cfg of await VerifyConfig.find({}).catch(() => [])) {
+            if (!client.guilds.cache.has(cfg.guildId)) continue;
+            if (await refreshVerifyPanel(client, cfg, { postIfMissing: false }).catch(() => false)) n++;
+        }
+        return n;
+    },
     // Message handler (DM answers + channel format)
     handleVerificationMessage,
     // Call once from ready event

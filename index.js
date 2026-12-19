@@ -6769,6 +6769,11 @@ client.once('clientReady', async () => {
     await checkAppAutoClose();
     // Redraw the application board on startup so button changes show without opening/closing a form
     try { await require('./commands/appbuilder').refreshStatusBoard(client); } catch (err) { console.error('[startup] board refresh failed:', err.message); }
+    // Redraw verification panels so they always use the latest design (edits the existing message)
+    require('./commands/verification').refreshAllVerifyPanels(client)
+        .then(n => console.log(`✅ Verification panels refreshed: ${n}`))
+        .catch(err => console.error('[verify panels] refresh failed:', err.message));
+
     // Keep the application queues' "waiting Xh" times fresh
     const refreshAllAppQueues = async () => {
         try {
