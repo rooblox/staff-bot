@@ -1407,12 +1407,18 @@ function appReviewRow(sub) {
 const OPEN_APP_STATUSES = ['pending', 'ticket_sent', 'ticket_opened'];
 // What each tier is, explained to the applicant in the offer (edit these to match your structure)
 const OFFER_TIERS = {
-    MR:  { name: 'MR (Middle Rank)', emoji: '🟢',
-           about: 'Middle Ranks run the café day to day: supervising shifts, helping newer staff, keeping orders and customers on track, and hosting sessions.' },
-    HR:  { name: 'HR (High Rank)', emoji: '🔵',
-           about: 'High Ranks manage the staff team: handling applications, tickets and discipline, running trainings, and making sure MRs and LRs have what they need.' },
-    SHR: { name: 'SHR (Super High Rank)', emoji: '🟣',
-           about: 'Super High Ranks help lead Kavià Café: planning updates and events, making big staff decisions, and overseeing HR and the departments.' },
+    MR:    { name: 'MR (Middle Rank)', emoji: '🟢', short: 'Runs the café day to day',
+             about: 'Middle Ranks run the café day to day: supervising shifts, helping newer staff, keeping orders and customers on track, and hosting sessions.' },
+    HRPR:  { name: 'HR (Public Relations)', emoji: '🤝', short: 'Partners and alliances',
+             about: 'Public Relations High Ranks look after our partners and alliances: handling alliance requests, representing Kavià Café in other communities, and keeping those relationships healthy.' },
+    HRHR:  { name: 'HR (Human Resources)', emoji: '📋', short: 'Staff team, apps and trainings',
+             about: 'Human Resources High Ranks look after the staff team: reviewing applications, handling tickets and staff concerns, running trainings, and keeping staff on track.' },
+    SHRPR: { name: 'SHR (Public Relations)', emoji: '🌐', short: 'Leads the PR team',
+             about: 'Public Relations Super High Ranks lead the PR team: overseeing alliances and partnerships, guiding PR staff, and making the bigger decisions about how we work with other groups.' },
+    SHRHR: { name: 'SHR (Human Resources)', emoji: '🗂️', short: 'Leads the HR team',
+             about: 'Human Resources Super High Ranks lead the HR team: overseeing staffing, applications and discipline, guiding HR staff, and making the bigger staff decisions.' },
+    VP:    { name: 'Vice President (Presidential)', emoji: '🎖️', short: 'Presidential Team, leads the whole café',
+             about: 'The Vice President is part of the Presidential Team: helping lead Kavià Café as a whole, overseeing every department, and working directly with the President on major decisions.' },
 };
 
 // Adds the 🔁 button to applications that were posted before it existed (runs on startup)
@@ -5221,7 +5227,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                 components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`app_offerpick_${subId}`)
                     .setPlaceholder('Pick the position to offer…')
                     .addOptions(
-                        ...Object.entries(OFFER_TIERS).map(([k, t]) => ({ label: t.name, value: k, emoji: t.emoji, description: t.about.slice(0, 100) })),
+                        ...Object.entries(OFFER_TIERS).map(([k, t]) => ({ label: t.name, value: k, emoji: t.emoji, description: t.short })),
                         { label: 'Other — type it in', value: 'OTHER', emoji: '✏️', description: 'Any other position (e.g. Media Team, Moderator)' }))] });
         }
 
