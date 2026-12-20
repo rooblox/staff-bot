@@ -190,8 +190,9 @@ td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}
 .inbox-tools{gap:10px;margin-bottom:14px}
 .inbox-tools .search{flex:1;min-width:220px}
-.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px}
-.seg button{background:none;border:0;color:var(--mute);padding:7px 12px;border-radius:9px;font-weight:600;font-size:14px;display:inline-flex;gap:6px;align-items:center}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px;max-width:100%;overflow-x:auto;scrollbar-width:none}
+.seg::-webkit-scrollbar{display:none}
+.seg button{white-space:nowrap;flex:none;background:none;border:0;color:var(--mute);padding:7px 12px;border-radius:9px;font-weight:600;font-size:14px;display:inline-flex;gap:6px;align-items:center}
 .seg button span{font-size:12px;color:var(--dim)}
 .seg button.on{background:var(--grad);color:#fff}
 .seg button.on span{color:rgba(255,255,255,.85)}
@@ -403,6 +404,21 @@ nav.bottom button.on{background:linear-gradient(180deg,rgba(163,107,255,.3),rgba
 .btn.primary{background:var(--grad);border:0;color:#fff;box-shadow:0 6px 18px rgba(209,107,224,.3)}
 .btn.primary:hover{filter:brightness(1.1);box-shadow:0 8px 24px rgba(255,111,174,.4)}
 .tabs button.on{background:var(--grad);border-color:transparent}
+.tabs button.likely:not(.on){border-color:rgba(241,196,15,.45);color:#f5d76e}
+.chip.star{background:rgba(241,196,15,.16);color:#f5d76e;border-color:rgba(241,196,15,.45)}
+.goalbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-bottom:12px;display:flex;flex-direction:column;gap:10px}
+.goalrow{display:flex;flex-direction:column;gap:6px}
+.goal-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+.goal-top span{color:#f5d76e;font-weight:700;font-size:14px}
+.goal-top span.dim{color:var(--mute);font-weight:400}
+.goalbar{height:8px;background:var(--panel2);border-radius:99px;overflow:hidden}
+.goalbar i{display:block;height:100%;background:linear-gradient(90deg,#f1c40f,#ff9f43);border-radius:99px;transition:width .4s}
+.goalrow.full .goalbar i{background:linear-gradient(90deg,#3ecf8e,#2ecc71)}
+.goal-note{font-size:13px}.goal-note.warn{color:#ffb84d}.goal-note a{color:#f5d76e;font-weight:700}
+.goal-set{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.goal-set label{font-size:13px;color:var(--mute);margin-right:4px}
+.goal-set input{width:64px;text-align:center;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:6px;font-size:15px;font-weight:700}
+.goal-hint{margin:-4px 0 12px}
 .discord{box-shadow:0 8px 24px rgba(88,101,242,.35)}
 .bars .bar .fill{background:var(--grad)}
 .bars .bar .fill.f1{background:linear-gradient(90deg,#f08fb5,#ff6fae)}.bars .bar .fill.f2{background:linear-gradient(90deg,#7fb6ff,#4da3ff)}.bars .bar .fill.f3{background:linear-gradient(90deg,#7fd9a8,#3ecf8e)}.bars .bar .fill.f4{background:linear-gradient(90deg,#f2c46b,#ffb84d)}.bars .bar .fill.f5{background:linear-gradient(90deg,#c49bff,#a36bff)}
@@ -635,7 +651,7 @@ async function pageOverview(view) {
 let appFilter = { status: 'waiting', form: '', q: '' };
 let APPS = null;            // { data, list, selected }
 const wide = () => matchMedia('(min-width: 1100px)').matches;
-const inStatus = (s, st) => st === 'all' || (st === 'waiting' ? WAITING.includes(s.status) : s.status === st);
+const inStatus = (s, st) => st === 'all' || (st === 'waiting' ? WAITING.includes(s.status) : st === 'likely' ? WAITING.includes(s.status) && !!s.likelyBy : st === 'rest' ? WAITING.includes(s.status) && !s.likelyBy : s.status === st);
 const deptDot = f => { const d = (f?.depts || [])[0] || ''; const c = /Presiden|Owner/.test(d) ? '#f1c40f' : /SHR/.test(d) ? '#ff5c7a' : /PR/.test(d) ? '#ff6fae' : /Media/.test(d) ? '#4da3ff' : /Dev/.test(d) ? '#3ecf8e' : /HR|Human/.test(d) ? '#ffb84d' : /MR/.test(d) ? '#a36bff' : '#9b93a8'; return `<span class="dot" style="background:${c}"></span>`; };
 const avatarImg = (id, size = 40) => { const u = USERS[id] || {}; return u.avatar ? `<img class="av" style="width:${size}px;height:${size}px" src="${h(u.avatar)}" alt="">` : `<span class="av ph" style="width:${size}px;height:${size}px;line-height:${size}px">${h((u.name || '?')[0])}</span>`; };
 
@@ -647,7 +663,7 @@ function catStats(data) {
     const subs = data.submissions.filter(s => ids.has(s.formId));
     const waiting = subs.filter(s => WAITING.includes(s.status));
     const oldest = waiting.reduce((o, s) => (!o || new Date(s.submittedAt) < new Date(o) ? s.submittedAt : o), null);
-    return { ...c, forms, subs, waiting: waiting.length, open: forms.filter(f => f.open).length, oldest,
+    return { ...c, forms, subs, waiting: waiting.length, likely: waiting.filter(s => s.likelyBy).length, open: forms.filter(f => f.open).length, oldest,
       formWaiting: forms.map(f => ({ f, n: waiting.filter(s => s.formId === f.id).length })) };
   }).filter(c => c.forms.length);
 }
@@ -672,6 +688,7 @@ async function pageApplications(view, cat) {
       <div class="kbd-hint">⌨️ <kbd>J</kbd><kbd>K</kbd> move · <kbd>P</kbd> pass · <kbd>D</kbd> decline · <kbd>C</kbd> claim</div>
     </div>
     <div class="formchips" id="formChips"></div>
+    <div id="goalBox"></div>
     <div class="row wrap inbox-tools">
       <div class="seg" id="appTabs"></div>
       <input class="search" id="aq" placeholder="🔍  Search name, Roblox username or #number" value="${h(appFilter.q)}">
@@ -698,11 +715,56 @@ function pageAppCategories(view, data, cats) {
       <a class="catcard ${c.waiting ? 'hot' : ''}" href="#/applications/${h(c.key)}">
         <div class="cat-top"><span class="cat-ic">${c.icon}</span><span class="cat-name">${h(c.label)}</span>${c.open ? `<span class="chip good">${c.open} open</span>` : '<span class="chip">Closed</span>'}</div>
         <div class="cat-n"><span data-count="${c.waiting}">0</span><small>waiting</small></div>
-        <div class="cat-meta">${c.oldest ? `⏱️ Oldest waiting ${ago(c.oldest)}` : '✨ All caught up'} · ${c.subs.length} total</div>
+        <div class="cat-meta">${c.oldest ? `⏱️ Oldest waiting ${ago(c.oldest)}` : '✨ All caught up'} ${c.likely ? ` · ⭐ ${c.likely} likely` : ''} · ${c.subs.length} total</div>
         <div class="cat-forms">${c.formWaiting.map(({ f, n }) => `<span class="cf">${f.open ? '<i class="on"></i>' : '<i></i>'}${h(f.name)}${n ? `<b>${n}</b>` : ''}</span>`).join('')}</div>
         <div class="cat-go">Open ${h(c.label)} →</div>
       </a>`).join('') || '<div class="empty">There are no application forms for your department yet.</div>'}</div>`;
   countUp(view);
+}
+
+// 🎯 Hiring goal: how many we want from a form vs. how many ⭐ likely hires are picked
+function goalStats(f) {
+  const waiting = APPS.data.submissions.filter(s => s.formId === f.id && WAITING.includes(s.status));
+  const picked = waiting.filter(s => s.likelyBy).length;
+  return { goal: f.hiringGoal, picked, others: waiting.length - picked };
+}
+function drawGoal() {
+  const box = $('#goalBox'); if (!box) return;
+  const d = APPS.data;
+  const f = appFilter.form ? d.forms.find(x => x.id === appFilter.form) : null;
+  const bar = (g, name) => {
+    const pct = Math.min(100, (g.picked / g.goal) * 100), full = g.picked >= g.goal, over = g.picked > g.goal;
+    return `<div class="goalrow ${full ? 'full' : ''}">
+      <div class="goal-top"><b>${name ? h(name) + ' · ' : ''}🎯 Hiring ${g.goal}</b><span>⭐ ${g.picked} / ${g.goal} picked${full ? ' ✅' : ''}</span></div>
+      <div class="goalbar"><i style="width:${pct}%"></i></div>
+      ${over ? `<div class="goal-note warn">⚠️ ${g.picked} picks for ${g.goal} spot${g.goal === 1 ? '' : 's'} — narrow it down in <a href="#" data-gotab="likely">⭐ Likely hires</a>.</div>`
+        : full && g.others ? `<div class="goal-note">✅ Spots filled. <a href="#" data-gotab="rest">${g.others} not picked</a> can be declined or offered another position.</div>`
+        : !full ? `<div class="goal-note dim">${g.goal - g.picked} more to pick — open an application and press ⭐ <b>Mark as likely hire</b>.</div>` : ''}
+    </div>`;
+  };
+  if (f) {
+    const g = f.hiringGoal ? goalStats(f) : null;
+    box.innerHTML = `<div class="goalbox">
+      ${g ? bar(g) : `<div class="goal-top"><b>🎯 Hiring goal</b><span class="dim">Not set — set how many you want and the ⭐ picks will count toward it.</span></div>`}
+      <div class="goal-set"><label>How many are we hiring?</label>
+        <button type="button" class="btn sm" data-gstep="-1">−</button><input type="number" id="goalIn" min="0" max="100" value="${f.hiringGoal || ''}" placeholder="—"><button type="button" class="btn sm" data-gstep="1">+</button>
+        <button type="button" class="btn sm primary" id="goalSave">Save</button>${f.hiringGoal ? '<button type="button" class="btn sm ghost" id="goalClear">Clear</button>' : ''}</div>
+    </div>`;
+    const inp = $('#goalIn');
+    box.querySelectorAll('[data-gstep]').forEach(b => b.onclick = () => { inp.value = Math.max(0, Math.min(100, (+inp.value || 0) + +b.dataset.gstep)) || ''; });
+    const save = async v => {
+      try { const r = await api(`forms/${f.id}/goal`, { method: 'POST', body: { goal: v } }); f.hiringGoal = r.hiringGoal; toast(r.hiringGoal ? `🎯 Hiring ${r.hiringGoal} for ${f.name}` : 'Hiring goal cleared'); drawApps(true); }
+      catch (e) { if (e.message !== 'login') toast(e.message, true); }
+    };
+    $('#goalSave').onclick = () => save(inp.value === '' ? null : +inp.value);
+    inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('#goalSave').click(); } };
+    if ($('#goalClear')) $('#goalClear').onclick = () => save(null);
+  } else {
+    const withGoal = d.forms.filter(x => x.hiringGoal);
+    box.innerHTML = withGoal.length ? `<div class="goalbox">${withGoal.map(x => bar(goalStats(x), x.name)).join('')}<div class="goal-note dim">Pick a form above to change its hiring goal.</div></div>`
+      : `<div class="goal-hint dim small">🎯 Tip: pick a form above to set how many you're hiring, then ⭐ mark your likely hires.</div>`;
+  }
+  box.querySelectorAll('[data-gotab]').forEach(a => a.onclick = e => { e.preventDefault(); appFilter.status = a.dataset.gotab; drawApps(); });
 }
 
 function drawApps(keepPane = false) {
@@ -712,7 +774,10 @@ function drawApps(keepPane = false) {
     d.forms.map(f => `<button class="fchip ${appFilter.form === f.id ? 'on' : ''}" data-form="${h(f.id)}">${deptDot(f)}${h(f.name)}${f.open ? '<span class="open" title="Open">●</span>' : ''}<span class="cnt">${waitingFor(f.id)}</span></button>`).join('');
   $('#formChips').querySelectorAll('[data-form]').forEach(b => b.onclick = () => { appFilter.form = b.dataset.form; drawApps(); });
   const count = st => d.submissions.filter(s => inStatus(s, st) && (!appFilter.form || s.formId === appFilter.form)).length;
-  $('#appTabs').innerHTML = [['waiting', 'Waiting'], ['passed', 'Passed'], ['declined', 'Declined'], ['all', 'All']].map(([k, l]) => `<button class="${appFilter.status === k ? 'on' : ''}" data-st="${k}">${l}<span>${count(k)}</span></button>`).join('');
+  drawGoal();
+  const hasGoal = d.forms.some(f => f.hiringGoal && (!appFilter.form || f.id === appFilter.form));
+  if (appFilter.status === 'rest' && !hasGoal) appFilter.status = 'waiting';
+  $('#appTabs').innerHTML = [['waiting', 'Waiting'], ['likely', '⭐ Likely hires'], ...(hasGoal ? [['rest', 'Not picked']] : []), ['passed', 'Passed'], ['declined', 'Declined'], ['all', 'All']].map(([k, l]) => `<button class="${appFilter.status === k ? 'on' : ''}${k === 'likely' ? ' likely' : ''}" data-st="${k}">${l}<span>${count(k)}</span></button>`).join('');
   $('#appTabs').querySelectorAll('[data-st]').forEach(b => b.onclick = () => { appFilter.status = b.dataset.st; drawApps(); });
   const q = appFilter.q.toLowerCase().replace(/^#/, '').trim();
   APPS.list = d.submissions.filter(s => inStatus(s, appFilter.status) && (!appFilter.form || s.formId === appFilter.form) && (!q ||
@@ -725,7 +790,7 @@ function drawApps(keepPane = false) {
       <span class="arow-main">
         <span class="arow-top"><b>${h(USERS[s.userId]?.name || s.userTag || 'Unknown')}</b>${s.number ? `<span class="num">#${h(s.number)}</span>` : ''}<span class="when">${ago(s.submittedAt)}</span></span>
         <span class="arow-sub">${deptDot(formOf(s.formId))}${h(s.formName || 'Application')}</span>
-        <span class="arow-meta">${statusChip(s.status)}${s.roblox?.inGroup === false ? '<span class="chip bad">Not in group</span>' : ''}${s.isResubmit ? '<span class="chip info">Resubmit</span>' : ''}${s.claimedBy ? `<span class="claim" title="${h(USERS[s.claimedBy]?.name || '')} is reviewing">👀 ${avatarImg(s.claimedBy, 18)}</span>` : ''}${total ? `<span class="votes"><span class="vb"><i style="width:${(s.votesUp / total) * 100}%"></i></span>👍${s.votesUp} 👎${s.votesDown}</span>` : ''}</span>
+        <span class="arow-meta">${s.likelyBy && WAITING.includes(s.status) ? `<span class="chip star" title="Marked likely hire by ${h(USERS[s.likelyBy]?.name || '')}">⭐ Likely hire</span>` : ''}${statusChip(s.status)}${s.roblox?.inGroup === false ? '<span class="chip bad">Not in group</span>' : ''}${s.isResubmit ? '<span class="chip info">Resubmit</span>' : ''}${s.claimedBy ? `<span class="claim" title="${h(USERS[s.claimedBy]?.name || '')} is reviewing">👀 ${avatarImg(s.claimedBy, 18)}</span>` : ''}${total ? `<span class="votes"><span class="vb"><i style="width:${(s.votesUp / total) * 100}%"></i></span>👍${s.votesUp} 👎${s.votesDown}</span>` : ''}</span>
       </span></button>`;
   }).join('') || `<div class="pane-empty small"><div class="big">🎉</div><b>${d.forms.length ? 'Nothing here' : 'No forms for your department yet'}</b><span>${d.forms.length ? 'Try another tab or form.' : ''}</span></div>`;
   $('#alist').querySelectorAll('[data-app]').forEach(b => b.onclick = () => selectApp(b.dataset.app));
@@ -808,7 +873,7 @@ function appHead(d) {
   return `<div class="ahead">
       ${avatarImg(s.userId, 64)}
       <div class="ahead-main">
-        <div class="row wrap" style="gap:8px"><h2>${h(USERS[s.userId]?.name || s.userTag || 'Unknown')}</h2>${statusChip(s.status)}${s.isResubmit ? '<span class="chip info">Resubmitted</span>' : ''}</div>
+        <div class="row wrap" style="gap:8px"><h2>${h(USERS[s.userId]?.name || s.userTag || 'Unknown')}</h2>${s.likelyBy ? '<span class="chip star">⭐ Likely hire</span>' : ''}${statusChip(s.status)}${s.isResubmit ? '<span class="chip info">Resubmitted</span>' : ''}</div>
         <div class="dim small">@${h(s.userTag || '')} · ${h(s.formName || '')}${s.number ? ` #${h(s.number)}` : ''} · sent ${ago(s.submittedAt)}</div>
       </div>
     </div>
@@ -817,6 +882,7 @@ function appHead(d) {
       ${fact('Kavià group', rb.inGroup === true ? '<span class="ok">✔ In group</span>' : rb.inGroup === false ? '<span class="no">✘ Not in group</span>' : '—')}
       ${fact('Rank', h(rb.rank || '—'))}
       ${fact('Reviewing', s.claimedBy ? `👀 ${h(USERS[s.claimedBy]?.name || 'Someone')}` : 'Nobody yet')}
+      ${fact('Likely hire', s.likelyBy ? `⭐ ${h(USERS[s.likelyBy]?.name || 'Someone')}${s.likelyAt ? ` · ${ago(s.likelyAt)}` : ''}` : '—')}
     </div>
     <div class="votebar">
       <div class="vb big ${total ? '' : 'none'}"><i style="width:${total ? (s.votersUp.length / total) * 100 : 0}%"></i></div>

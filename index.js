@@ -1291,7 +1291,7 @@ async function refreshAppQueue(client, channelId, { moveToBottom = false } = {})
     return run.catch(err => console.error('[app queue] refresh failed:', err.message));
 }
 async function _refreshAppQueue(client, channelId, moveToBottom) {
-    const { AppSubmission, AppQueueBoard } = require('./db');
+    const { AppSubmission, AppQueueBoard, AppForm } = require('./db');
     const ch = await client.channels.fetch(channelId).catch(() => null);
     if (!ch?.isTextBased()) return;
     const pending = await AppSubmission.find({ logChannelId: channelId, status: { $in: ['pending', 'ticket_sent', 'ticket_opened'] } }).sort({ submittedAt: 1 });
@@ -1317,6 +1317,8 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
             (old ? ` · ⚠️ **${old}** waiting over a day` : '') +
             '\nPick one in the **dropdown** to Pass or Decline it right here, or click a button to read it first.');
         let embedChars = 400; // title + description + footer, roughly — Discord's cap is 6000 for the whole embed
+        const goals = new Map((await AppForm.find({ _id: { $in: [...new Set(pending.map(s => s.formId).filter(Boolean))] } }, { name: 1, hiringGoal: 1 }).lean().catch(() => []))
+            .filter(f => f.hiringGoal).map(f => [f.name, f.hiringGoal]));
         for (const [formName, subs] of [...byForm.entries()].slice(0, 25)) {
             const budget = Math.min(1024, 5600 - embedChars - 300);
             if (budget < 120) break;
@@ -1326,14 +1328,18 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
                 const waited = now - new Date(s.submittedAt).getTime();
                 const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
                 const link = mid ? ` · [Open](https://discord.com/channels/${ch.guildId}/${channelId}/${mid})` : '';
-                const extra = [s.claimedByTag ? `👀 ${String(s.claimedByTag).replace(/#0$/, '')}` : '', appVotesText(s)].filter(Boolean).join(' · ');
+                const extra = [s.likelyBy ? '⭐ Likely hire' : '', s.claimedByTag ? `👀 ${String(s.claimedByTag).replace(/#0$/, '')}` : '', appVotesText(s)].filter(Boolean).join(' · ');
                 const line = `${waited > 24 * 3600000 ? '⚠️' : '🟡'} ${s.number ? `\`#${s.number}\` ` : ''}<@${s.userId}> · ${fmtWaiting(waited)}${extra ? ` · ${extra}` : ''}${link}`;
                 if (used + line.length + 60 > budget) break;
                 lines.push(line); used += line.length + 1; shown++;
             }
             if (shown < subs.length) lines.push(`…and **${subs.length - shown}** more — all in the dropdowns below`);
             const value = lines.join('\n');
-            embed.addFields({ name: `${formName} — ${subs.length} waiting`.slice(0, 256), value });
+            const goal = goals.get(formName), picked = subs.filter(s => s.likelyBy).length;
+            const goalText = goal ? ` · 🎯 Hiring ${goal} · ⭐ ${picked}/${goal} picked${picked >= goal ? ' ✅' : ''}` : '';
+            embed.addFields({ name: `${formName} — ${subs.length} waiting${goalText}`.slice(0, 256),
+                value: (goal && picked >= goal && subs.length > picked ? `✅ **Spots filled** — the other **${subs.length - picked}** can be declined or offered another position.
+` : '') + value });
             embedChars += value.length + formName.length + 30;
         }
     }
@@ -1403,6 +1409,29 @@ function appReviewRow(sub) {
     );
 }
 
+// The staff website calls this after changing a hiring goal
+client.refreshAppQueue = channelId => refreshAppQueue(client, channelId);
+
+// 🎯 Hiring goal progress for a form: ⭐ picks among apps still waiting vs. the goal
+async function hiringProgress(formId) {
+    const { AppForm, AppSubmission } = require('./db');
+    const form = await AppForm.findById(formId).lean().catch(() => null);
+    if (!form?.hiringGoal) return null;
+    const waiting = await AppSubmission.find({ formId: String(formId), status: { $in: ['pending', 'ticket_sent', 'ticket_opened'] } }, { likelyBy: 1 }).lean();
+    const picked = waiting.filter(s => s.likelyBy).length;
+    return { goal: form.hiringGoal, picked, others: waiting.length - picked, formName: form.name };
+}
+
+// Third button row: ⭐ Likely hire — narrows the waiting list down to the strongest applicants
+function appLikelyRow(sub) {
+    const by = sub.likelyByTag ? String(sub.likelyByTag).replace(/#0$/, '') : null;
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`app_likely_${String(sub._id)}`).setEmoji('⭐')
+            .setLabel(by ? `Likely hire · ${by}`.slice(0, 80) : 'Mark as likely hire')
+            .setStyle(by ? ButtonStyle.Success : ButtonStyle.Secondary)
+    );
+}
+
 // ── 🔁 Offer another position ──
 const OPEN_APP_STATUSES = ['pending', 'ticket_sent', 'ticket_opened'];
 // What each tier is, explained to the applicant in the offer (edit these to match your structure)
@@ -1433,16 +1462,19 @@ async function addOfferButtonToOpenApps(client) {
         const msg = ch ? await ch.messages.fetch(mid).catch(() => null) : null;
         if (!msg || msg.author.id !== client.user.id) continue;
         const ids = msg.components.flatMap(r => r.components.map(c => c.customId || ''));
-        if (ids.some(id => id.startsWith('app_offer_'))) continue;
+        const hasOffer = ids.some(id => id.startsWith('app_offer_')), hasLikely = ids.some(id => id.startsWith('app_likely_'));
+        if (hasOffer && hasLikely) continue;
         const rows = msg.components.map(r => ActionRowBuilder.from(r));
-        const i = rows.findIndex(r => r.components.some(c => String(c.data?.custom_id || '').startsWith('app_claim_')));
-        if (i >= 0) rows[i] = appReviewRow(sub);
-        else if (rows.length < 5) rows.push(appReviewRow(sub));
-        else continue;
+        if (!hasOffer) {
+            const i = rows.findIndex(r => r.components.some(c => String(c.data?.custom_id || '').startsWith('app_claim_')));
+            if (i >= 0) rows[i] = appReviewRow(sub);
+            else if (rows.length < 5) rows.push(appReviewRow(sub));
+        }
+        if (!hasLikely && rows.length < 5) rows.push(appLikelyRow(sub));
         if (await msg.edit({ components: rows }).catch(() => null)) updated++;
         await new Promise(r => setTimeout(r, 400));
     }
-    if (updated) console.log(`[apps] Added the "Offer another position" button to ${updated} open application(s)`);
+    if (updated) console.log(`[apps] Added the newer review buttons (🔁 offer / ⭐ likely hire) to ${updated} open application(s)`);
 }
 
 // Re-draws the review row on the application's log post (after offering / an answer)
@@ -5020,6 +5052,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                         ];
                         const logRow = new ActionRowBuilder().addComponents(logButtons);
                         const reviewRow = appReviewRow(submission);
+                        const likelyRow = appLikelyRow(submission);
 
                         // Send all embeds; ping on the first, buttons on the last
                         const notifyRoleId = form.notifyRoleId || '1480839573390233702';
@@ -5029,7 +5062,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             const isLast = ei === embeds.length - 1;
                             logMsg = await logChannel.send({
                                 content: ei === 0 ? `<@&${notifyRoleId}> — new application from <@${interaction.user.id}>` : undefined,
-                                embeds: [embeds[ei]], components: isLast ? [logRow, reviewRow] : []
+                                embeds: [embeds[ei]], components: isLast ? [logRow, reviewRow, likelyRow] : []
                             });
                             logMessageIds.push(logMsg.id);
                         }
@@ -5137,6 +5170,30 @@ if (interaction.customId.startsWith('dmreply_')) {
         if (interaction.customId === 'app_mystatus') {
             await interaction.deferReply({ flags: 64 });
             await interaction.editReply({ embeds: [await buildMyApplications(interaction.user.id)] });
+            return;
+        }
+
+        // ── ⭐ Likely hire (toggle) ──
+        if (interaction.customId.startsWith('app_likely_')) {
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findById(interaction.customId.replace('app_likely_', '')).catch(() => null);
+            if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
+            if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
+            if (sub.likelyBy) { sub.likelyBy = null; sub.likelyByTag = null; sub.likelyAt = null; }
+            else { sub.likelyBy = interaction.user.id; sub.likelyByTag = interaction.user.username; sub.likelyAt = new Date(); }
+            await sub.save();
+            const rows = interaction.message.components.map(r => ActionRowBuilder.from(r));
+            const idx = rows.findIndex(r => r.components.some(c => c.data?.custom_id?.startsWith('app_likely_')));
+            rows[idx === -1 ? rows.length : idx] = appLikelyRow(sub);
+            await interaction.update({ components: rows.slice(0, 5) });
+            refreshAppQueue(client, sub.logChannelId);
+            const prog = sub.likelyBy ? await hiringProgress(sub.formId).catch(() => null) : null;
+            if (prog) {
+                const msg = prog.picked > prog.goal ? `⚠️ That's **${prog.picked}** likely hires for **${prog.goal}** spot${prog.goal === 1 ? '' : 's'} on **${prog.formName}** — you may want to narrow it down.`
+                    : prog.picked === prog.goal ? `🎯 All **${prog.goal}** spot${prog.goal === 1 ? '' : 's'} on **${prog.formName}** are picked!${prog.others ? ` The other **${prog.others}** waiting can be declined or offered another position.` : ''}`
+                    : `⭐ **${prog.picked}/${prog.goal}** picked for **${prog.formName}**.`;
+                await interaction.followUp({ content: msg, flags: 64 }).catch(() => {});
+            }
             return;
         }
 

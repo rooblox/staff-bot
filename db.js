@@ -252,6 +252,7 @@ const appFormSchema = new mongoose.Schema({
     openMessageId: String,
     openChannelId: String,
     notifyRoleId: String,
+    hiringGoal: { type: Number, default: null },   // 🎯 how many people we want to hire from this form (set on the staff website)
     redirectChannelId: String,   // if set, button says "Go to #channel" instead of opening DM form
     redirectChannelName: String,
     openedById: String,          // Discord user ID of whoever ran /application open
@@ -294,6 +295,9 @@ const appSubmissionSchema = new mongoose.Schema({
     claimedByTag: String,
     votesUp: [String],                    // 👍 staff user IDs
     votesDown: [String],                  // 👎 staff user IDs
+    likelyBy: String,                     // ⭐ "Likely hire" — staff user ID who marked it
+    likelyByTag: String,
+    likelyAt: Date,
     ticketChannelId: String,              // the ticket this application is linked to (results go there)
     waitingGroupJoin: Boolean,            // passed but not in the Roblox group yet → watched every 15 min
     waitingGroupSince: Date,

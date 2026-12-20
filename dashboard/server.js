@@ -207,7 +207,7 @@ module.exports = function mountDashboard(app, client) {
             id: String(s._id), number: s.number || null, formId: s.formId, formName: s.formName, userId: s.userId, userTag: s.userTag,
             status: s.status, isResubmit: !!s.isResubmit, submittedAt: s.submittedAt,
             roblox: s.roblox ? { id: s.roblox.id, username: s.roblox.username, inGroup: s.roblox.inGroup, rank: s.roblox.rank } : null,
-            claimedBy: s.claimedBy || null, votesUp: (s.votesUp || []).length, votesDown: (s.votesDown || []).length,
+            claimedBy: s.claimedBy || null, likelyBy: s.likelyBy || null, likelyAt: s.likelyAt || null, votesUp: (s.votesUp || []).length, votesDown: (s.votesDown || []).length,
             passedBy: s.passedBy || null, passedAt: s.passedAt || null, declinedBy: s.declinedBy || null, declinedAt: s.declinedAt || null,
             declineReason: s.declineReason || null, waitingGroupJoin: !!s.waitingGroupJoin, offer: s.offer ? { formName: s.offer.formName, status: s.offer.status } : null,
             ticketChannelId: s.ticketChannelId || null
@@ -230,7 +230,7 @@ module.exports = function mountDashboard(app, client) {
         return {
             counts: { waiting, openForms, loas, sessions, tickets },
             recent: recent.map(slimSub),
-            users: await resolveUsers(recent.flatMap(s => [s.userId, s.claimedBy, s.passedBy, s.declinedBy]).filter(Boolean))
+            users: await resolveUsers(recent.flatMap(s => [s.userId, s.claimedBy, s.likelyBy, s.passedBy, s.declinedBy]).filter(Boolean))
         };
     }
 
@@ -239,10 +239,10 @@ module.exports = function mountDashboard(app, client) {
         const formIds = forms.map(f => String(f._id));
         const subs = await AppSubmission.find({ formId: { $in: formIds } }).sort({ submittedAt: -1 }).limit(400).lean();
         return {
-            forms: forms.map(f => ({ id: String(f._id), name: f.name, department: f.department, open: !!f.open, depts: formDepts(f), category: formCategory(f).key })),
+            forms: forms.map(f => ({ id: String(f._id), name: f.name, department: f.department, open: !!f.open, depts: formDepts(f), category: formCategory(f).key, hiringGoal: f.hiringGoal || null })),
             categories: CATEGORIES.map(({ key, label, icon }) => ({ key, label, icon })),
             submissions: subs.map(slimSub),
-            users: await resolveUsers(subs.flatMap(s => [s.userId, s.claimedBy, s.passedBy, s.declinedBy]).filter(Boolean))
+            users: await resolveUsers(subs.flatMap(s => [s.userId, s.claimedBy, s.likelyBy, s.passedBy, s.declinedBy]).filter(Boolean))
         };
     }
 
@@ -267,7 +267,7 @@ module.exports = function mountDashboard(app, client) {
         if (!canReview(me, form || { name: sub.formName })) return { status: 403, error: 'This application is for another department.' };
         const qs = (form?.questions || []).map(q => (typeof q === 'string' ? q : (q?.text || '')).replace(/^\[[^\]]*\]\s*/, ''));
         const post = await logPostOf(sub);
-        const ids = [sub.userId, sub.claimedBy, sub.passedBy, sub.declinedBy, ...(sub.votesUp || []), ...(sub.votesDown || [])].filter(Boolean);
+        const ids = [sub.userId, sub.claimedBy, sub.likelyBy, sub.passedBy, sub.declinedBy, ...(sub.votesUp || []), ...(sub.votesDown || [])].filter(Boolean);
         return {
             sub: { ...slimSub(sub), votersUp: sub.votesUp || [], votersDown: sub.votesDown || [] },
             form: form ? { id: String(form._id), name: form.name, department: form.department } : null,
@@ -552,6 +552,19 @@ module.exports = function mountDashboard(app, client) {
                     const s = await bridge.clickRealMessage(client, member, m.message, body.customId, body.values);
                     return send(res, 200, await decorate(bridge.viewOf(s)));
                 } catch (err) { return fail(res, 400, err.message); }
+            }
+            // 🎯 Set how many people we're hiring from a form (anyone who reviews that form)
+            if (parts[0] === 'forms' && parts[1] && parts[2] === 'goal') {
+                const form = await AppForm.findById(parts[1]).catch(() => null);   // a bad id just isn't found
+                if (!form) return fail(res, 404, 'Form not found');
+                if (!canReview(me, form)) return fail(res, 403, 'You don\'t review this form.');
+                const n = body.goal === null || body.goal === '' || Number(body.goal) === 0 ? null : Math.floor(Number(body.goal));
+                if (n !== null && !(n >= 1 && n <= 100)) return fail(res, 400, 'Pick a number from 1 to 100.');
+                form.hiringGoal = n;
+                await form.save();
+                console.log(`[staff dashboard] ${me.tag} set the hiring goal for "${form.name}" to ${n ?? 'none'}`);
+                if (form.logChannelId) client.refreshAppQueue?.(form.logChannelId);
+                return send(res, 200, { ok: true, hiringGoal: n });
             }
             // Run a slash command
             if (parts[0] === 'run') {
