@@ -644,6 +644,12 @@ if (action === 'ready') {
         res.status(200).json({ status: 'ok', bot: client.user?.tag || 'not ready' });
     });
 
+    // ========== STAFF DASHBOARD WEBSITE (dashboard/) ==========
+    // Login with Discord → applications, staff records and every command. Uses /, /login, /callback,
+    // /logout, /brand and /dapi/* only — the game routes above are untouched.
+    try { require('./dashboard/server')(app, client); }
+    catch (err) { console.error('❌ Staff dashboard failed to start:', err); }
+
     const PORT = process.env.PORT || 3000;
     app.listen(PORT, '0.0.0.0', (err) => {
         if (err) {

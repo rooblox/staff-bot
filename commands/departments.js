@@ -8,7 +8,7 @@ const DEPARTMENTS = {
     },
     'PR Member': {
         serverId: '1385081586285940796',
-        roleId: '1485100238715883720',
+        roleId: '1582566825000964177',   // Staff Perms (replaced the deleted "bot perms" role)
         logChannelId: '1482430133561196625',
         loaChannelId: '1493722891278221432',
         loaLogChannelId: '1493722607264993471'
