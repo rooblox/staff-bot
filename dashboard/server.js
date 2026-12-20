@@ -20,12 +20,29 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { PermissionsBitField } = require('discord.js');
+const { PermissionsBitField, EmbedBuilder } = require('discord.js');
+const mongoose = require('mongoose');
 const bridge = require('./bridge');
 const db = require('../db');
 const { DEPARTMENTS, MAIN_GUILD_ID, MAIN_REQUIRED_ROLE_ID } = require('../commands/departments');
 
 const API = '/dapi/';
+const USAGE_CHANNEL_ID = '1584323450825343066';    // website viewing log: ONE message, edited (no pings)
+const VISIT_GAP_MS = 30 * 60 * 1000;               // a new visit counts after 30 minutes away
+
+// Website visits (own collection, survives restarts)
+const StaffDashUser = mongoose.models.StaffDashUser || mongoose.model('StaffDashUser', new mongoose.Schema({
+    userId:     { type: String, required: true, unique: true },
+    leadership: { type: Boolean, default: false },
+    depts:      { type: [String], default: [] },
+    visits:     { type: Number, default: 0 },
+    firstAt:    { type: Date, default: Date.now },
+    lastAt:     { type: Date, default: Date.now }
+}));
+const StaffDashConfig = mongoose.models.StaffDashConfig || mongoose.model('StaffDashConfig', new mongoose.Schema({
+    key:   { type: String, required: true, unique: true },
+    value: { type: String, default: null }
+}));
 const SESSION_DAYS = 7;
 const LEAD_DEPTS = ['Ownership', 'Presidential Team', 'SHR'];
 const WAITING = ['pending', 'ticket_sent', 'ticket_opened'];
@@ -318,6 +335,105 @@ module.exports = function mountDashboard(app, client) {
     }
     const chatCommands = () => [...client.commands.values()].filter(c => c.data).map(c => ({ c, d: bridge.toJSON(c.data) })).filter(x => (x.d.type ?? 1) === 1);
 
+    // ─────────────────────────── Viewing log ───────────────────────────
+    // ONE message in the log channel, edited as people use the site (edits don't notify anyone).
+    const visitLocks = new Set();
+    async function recordVisit(me) {
+        if (visitLocks.has(me.id)) return;
+        visitLocks.add(me.id);
+        try {
+            const now = new Date();
+            let doc = await StaffDashUser.findOne({ userId: me.id });
+            const isNewVisit = !doc || now - doc.lastAt >= VISIT_GAP_MS;
+            if (!doc) doc = new StaffDashUser({ userId: me.id, firstAt: now });
+            doc.lastAt = now;
+            doc.leadership = !!me.leadership;
+            doc.depts = me.depts || [];
+            if (isNewVisit) doc.visits += 1;
+            await doc.save();
+            if (isNewVisit) scheduleUsage(15000);
+        } finally { visitLocks.delete(me.id); }
+    }
+    let usageTimer = null;
+    function scheduleUsage(delay = 15000) {
+        if (usageTimer) return;
+        usageTimer = setTimeout(() => { usageTimer = null; updateUsage().catch(err => console.error('[staff dashboard usage] Update failed:', err.message)); }, delay);
+    }
+    // Everyone who can use the site: department role holders + main-server leadership role
+    let membersLoadedAt = 0;
+    async function loadMembers() {           // fill the member cache (at most every 30 min) so role lists are complete
+        if (Date.now() - membersLoadedAt < 30 * 60 * 1000) return;
+        membersLoadedAt = Date.now();
+        const ids = new Set([MAIN_GUILD_ID, ...Object.values(DEPARTMENTS).map(d => d.serverId)]);
+        for (const id of ids) await client.guilds.cache.get(id)?.members.fetch().catch(() => {});
+    }
+    function eligibleStaff() {
+        const people = new Map();   // id → { lead }
+        const add = (m, lead) => { if (m.user.bot) return; const cur = people.get(m.id); people.set(m.id, { lead: !!(cur?.lead || lead) }); };
+        for (const [name, d] of Object.entries(DEPARTMENTS)) {
+            const role = client.guilds.cache.get(d.serverId)?.roles.cache.get(d.roleId);
+            role?.members.forEach(m => add(m, LEAD_DEPTS.includes(name)));
+        }
+        client.guilds.cache.get(MAIN_GUILD_ID)?.roles.cache.get(MAIN_REQUIRED_ROLE_ID)?.members.forEach(m => add(m, true));
+        return people;
+    }
+    async function updateUsage() {
+        const ch = await client.channels.fetch(USAGE_CHANNEL_ID).catch(() => null);
+        if (!ch) return console.error('[staff dashboard usage] Log channel not found:', USAGE_CHANNEL_ID);
+        await loadMembers();
+        const docs = await StaffDashUser.find({}).lean();
+        const used = new Set(docs.map(d => d.userId));
+        const people = eligibleStaff();
+        const all = [...people.keys()], leaders = all.filter(id => people.get(id).lead);
+        const count = ids => ids.filter(id => used.has(id)).length;
+        const notYet = all.filter(id => !used.has(id));
+        const week = Date.now() - 7 * 86400000;
+        const fit = (items, max) => {
+            const out = [];
+            for (const it of items) { if ((out.join(' ') + ' ' + it).length > max) break; out.push(it); }
+            return out.length < items.length ? `${out.join(' ')} …and ${items.length - out.length} more` : out.join(' ');
+        };
+        const summary = new EmbedBuilder()
+            .setTitle('📊 Staff Website Usage')
+            .setDescription(`Who's using the staff website — this message updates by itself.\n🔗 ${BASE_URL}`)
+            .addFields(
+                { name: '👑 Leadership', value: `**${count(leaders)}** / ${leaders.length} have used it`, inline: true },
+                { name: '🛠️ All staff', value: `**${count(all)}** / ${all.length} have used it`, inline: true },
+                { name: '📅 Active this week', value: `**${docs.filter(d => new Date(d.lastAt) >= week).length}** people`, inline: true },
+                { name: '🔁 Total visits', value: `**${docs.reduce((n, d) => n + (d.visits || 0), 0)}**`, inline: true },
+                { name: `⏳ Haven't logged in yet (${notYet.length})`, value: fit(notYet.map(id => `<@${id}>`), 1000) || 'Everyone has logged in 🎉', inline: false }
+            )
+            .setColor(0xD16BE0);
+        const lines = docs.sort((x, y) => new Date(y.lastAt) - new Date(x.lastAt)).map(d =>
+            `${d.leadership ? '👑' : '🛠️'} <@${d.userId}> · **${d.visits}** visit${d.visits === 1 ? '' : 's'}${d.leadership || !d.depts?.length ? '' : ` · ${d.depts.join(', ')}`} · <t:${Math.floor(new Date(d.lastAt).getTime() / 1000)}:R>`);
+        const embeds = [summary];
+        let budget = 6000 - 900, chunk = [], shown = 0;
+        const flush = () => {
+            if (!chunk.length) return;
+            embeds.push(new EmbedBuilder().setTitle(embeds.length === 1 ? `🧑‍💻 Who's used it (${lines.length})` : '\u200b').setDescription(chunk.join('\n')).setColor(0x9B59B6));
+            chunk = [];
+        };
+        for (const line of lines) {
+            if (budget - line.length < 120 || embeds.length >= 9) break;
+            if ((chunk.join('\n') + '\n' + line).length > 3900) flush();
+            chunk.push(line); shown++; budget -= line.length + 1;
+        }
+        if (shown < lines.length) chunk.push(`…and ${lines.length - shown} more`);
+        flush();
+        if (!lines.length) embeds.push(new EmbedBuilder().setTitle("🧑‍💻 Who's used it").setDescription('Nobody yet').setColor(0x9B59B6));
+        embeds[embeds.length - 1].setFooter({ text: 'Kavià Staff Website • 👑 Leadership · 🛠️ Staff' }).setTimestamp();
+
+        const saved = await StaffDashConfig.findOne({ key: 'usage_message' }).lean().catch(() => null);
+        const msg = saved?.value ? await ch.messages.fetch(saved.value).catch(() => null) : null;
+        if (msg) await msg.edit({ embeds }).catch(err => console.error('[staff dashboard usage] Edit failed:', err.message));
+        else {
+            const sent = await ch.send({ embeds, allowedMentions: { parse: [] } }).catch(err => console.error('[staff dashboard usage] Post failed:', err.message));
+            if (sent) await StaffDashConfig.updateOne({ key: 'usage_message' }, { value: sent.id }, { upsert: true }).catch(() => {});
+        }
+    }
+    setTimeout(() => scheduleUsage(0), 2 * 60 * 1000).unref?.();
+    setInterval(() => scheduleUsage(0), 6 * 60 * 60 * 1000).unref?.();
+
     // ─────────────────────────── Router ───────────────────────────
     const isDashPath = p => p === '/' || p === '/login' || p === '/callback' || p === '/logout' || p === '/brand' || p === '/logo.png' || p === '/logo.jpg' || p.startsWith(API);
 
@@ -365,7 +481,10 @@ module.exports = function mountDashboard(app, client) {
         const lead = me.leadership;
 
         if (req.method === 'GET') {
-            if (parts[0] === 'me') return send(res, 200, me);
+            if (parts[0] === 'me') {
+                recordVisit(me).catch(err => console.error('[staff dashboard usage]', err.message));
+                return send(res, 200, me);
+            }
             if (parts[0] === 'overview') return send(res, 200, await apiOverview(me));
             if (parts[0] === 'applications' && !parts[1]) return send(res, 200, await apiApplications(me));
             if (parts[0] === 'applications' && parts[1]) { const r = await apiApplication(me, parts[1]); return r.error ? fail(res, r.status, r.error) : send(res, 200, r); }

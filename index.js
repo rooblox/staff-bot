@@ -6722,7 +6722,7 @@ client.on('messageCreate', async message => {
                         lastActiveAt: '$$NOW',
                         weekStartDate: weekStart,
                     } }],
-                    { upsert: true }
+                    { upsert: true, updatePipeline: true }   // Mongoose 9 needs this for [ ... ] updates
                 ).catch(async err => {
                     // Older MongoDB without pipeline updates → plain count so tracking never stops
                     console.error('[staff msg tracking] rollover update failed, using simple count:', err.message);
