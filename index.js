@@ -1396,8 +1396,61 @@ function appReviewRow(sub) {
             .setEmoji('👀').setStyle(claimed ? ButtonStyle.Primary : ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`app_voteup_${id}`).setLabel(String(up)).setEmoji('👍').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`app_votedown_${id}`).setLabel(String(down)).setEmoji('👎').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId(`app_remind_${id}`).setLabel('🔔 Remind Me').setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId(`app_remind_${id}`).setLabel('🔔 Remind Me').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`app_offer_${id}`).setEmoji('🔁')
+            .setLabel(sub.offer?.status === 'pending' ? `Offered: ${sub.offer.formName}`.slice(0, 80) : 'Offer another position')
+            .setStyle(sub.offer?.status === 'pending' ? ButtonStyle.Primary : ButtonStyle.Secondary)
     );
+}
+
+// ── 🔁 Offer another position ──
+const OPEN_APP_STATUSES = ['pending', 'ticket_sent', 'ticket_opened'];
+
+// Adds the 🔁 button to applications that were posted before it existed (runs on startup)
+async function addOfferButtonToOpenApps(client) {
+    const { AppSubmission } = require('./db');
+    const subs = await AppSubmission.find({ status: { $in: OPEN_APP_STATUSES } }).catch(() => []);
+    let updated = 0;
+    for (const sub of subs) {
+        const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+        if (!mid || !sub.logChannelId) continue;
+        const ch = await client.channels.fetch(sub.logChannelId).catch(() => null);
+        const msg = ch ? await ch.messages.fetch(mid).catch(() => null) : null;
+        if (!msg || msg.author.id !== client.user.id) continue;
+        const ids = msg.components.flatMap(r => r.components.map(c => c.customId || ''));
+        if (ids.some(id => id.startsWith('app_offer_'))) continue;
+        const rows = msg.components.map(r => ActionRowBuilder.from(r));
+        const i = rows.findIndex(r => r.components.some(c => String(c.data?.custom_id || '').startsWith('app_claim_')));
+        if (i >= 0) rows[i] = appReviewRow(sub);
+        else if (rows.length < 5) rows.push(appReviewRow(sub));
+        else continue;
+        if (await msg.edit({ components: rows }).catch(() => null)) updated++;
+        await new Promise(r => setTimeout(r, 400));
+    }
+    if (updated) console.log(`[apps] Added the "Offer another position" button to ${updated} open application(s)`);
+}
+
+// Re-draws the review row on the application's log post (after offering / an answer)
+async function refreshAppReviewRow(client, sub) {
+    const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+    const ch = mid && sub.logChannelId ? await client.channels.fetch(sub.logChannelId).catch(() => null) : null;
+    const msg = ch ? await ch.messages.fetch(mid).catch(() => null) : null;
+    if (!msg) return;
+    const rows = msg.components.map(r => ActionRowBuilder.from(r));
+    const i = rows.findIndex(r => r.components.some(c => String(c.data?.custom_id || '').startsWith('app_claim_') || String(c.data?.custom_id || '').startsWith('app_offer_')));
+    if (i < 0) return;
+    rows[i] = appReviewRow(sub);
+    await msg.edit({ components: rows }).catch(() => {});
+}
+
+// A short note under the application's log post
+async function noteOnAppLog(client, sub, payload) {
+    const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+    const ch = sub.logChannelId ? await client.channels.fetch(sub.logChannelId).catch(() => null) : null;
+    if (!ch?.isTextBased()) return;
+    const msg = mid ? await ch.messages.fetch(mid).catch(() => null) : null;
+    if (msg) await msg.reply({ ...payload, allowedMentions: { parse: [] } }).catch(() => ch.send({ ...payload, allowedMentions: { parse: [] } }).catch(() => {}));
+    else await ch.send({ ...payload, allowedMentions: { parse: [] } }).catch(() => {});
 }
 function appVotesText(sub) {
     const up = sub.votesUp?.length || 0, down = sub.votesDown?.length || 0;
@@ -2377,7 +2430,8 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
             const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId(`app_pass_${sub._id}`).setLabel('✅ Pass').setStyle(ButtonStyle.Success),
-                new ButtonBuilder().setCustomId(`app_decline_${sub._id}`).setLabel('❌ Decline').setStyle(ButtonStyle.Danger));
+                new ButtonBuilder().setCustomId(`app_decline_${sub._id}`).setLabel('❌ Decline').setStyle(ButtonStyle.Danger),
+                new ButtonBuilder().setCustomId(`app_offer_${sub._id}`).setLabel('Offer another position').setEmoji('🔁').setStyle(ButtonStyle.Secondary));
             if (mid) row.addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Read it').setEmoji('📋')
                 .setURL(`https://discord.com/channels/${interaction.guildId}/${sub.logChannelId}/${mid}`));
             return interaction.reply({ flags: 64, components: [row], embeds: [new EmbedBuilder().setColor(0x5865f2)
@@ -2385,6 +2439,16 @@ await channel.send({ embeds: [new EmbedBuilder().setDescription(`➕ **${interac
                 .setDescription(`From <@${sub.userId}> · sent <t:${Math.floor(new Date(sub.submittedAt).getTime() / 1000)}:R>` +
                     (sub.status !== 'pending' ? '\n🎫 Sent to a ticket — still needs a final Pass or Decline.' : '') +
                     '\n\n**Decline** sends them your Declined message (ticket or DMs).')] });
+        }
+
+        // ── 🔁 Offer another position: picked the position → optional note ──
+        if (interaction.customId.startsWith('app_offerpick_')) {
+            const subId = interaction.customId.replace('app_offerpick_', '');
+            const formId = interaction.values[0];
+            return interaction.showModal(new ModalBuilder().setCustomId(`app_offermodal_${subId}_${formId}`).setTitle('Offer another position')
+                .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('note')
+                    .setLabel('Note to the applicant (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500)
+                    .setPlaceholder("e.g. We loved your answers and think you'd be a great fit here!"))));
         }
 
         // ── ⏳ Waiting on Rank: picked the rank ──
@@ -5123,6 +5187,87 @@ if (interaction.customId.startsWith('dmreply_')) {
             return interaction.editReply({ content: `✅ Ranked **${sub.roblox.username}**: ${current.name} → **${newRole.name}**.` });
         }
 
+        // ── 🔁 Offer another position (staff) ──
+        if (interaction.customId.startsWith('app_offer_')) {
+            const subId = interaction.customId.replace('app_offer_', '');
+            const { AppSubmission, AppForm } = require('./db');
+            const sub = await AppSubmission.findById(subId).catch(() => null);
+            if (!sub) return interaction.reply({ content: '❌ Application not found.', flags: 64 });
+            if (!OPEN_APP_STATUSES.includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
+            const forms = (await AppForm.find({ _id: { $ne: sub.formId } }).catch(() => []))
+                .sort((a, b) => (b.open ? 1 : 0) - (a.open ? 1 : 0) || String(a.name).localeCompare(String(b.name))).slice(0, 25);
+            if (!forms.length) return interaction.reply({ content: '❌ There are no other positions (application forms) to offer.', flags: 64 });
+            return interaction.reply({ flags: 64,
+                content: `🔁 Which position do you want to offer <@${sub.userId}> instead of **${sub.formName}**?` +
+                    (sub.offer?.status === 'pending' ? `\n⚠️ They already have a pending offer for **${sub.offer.formName}** — a new one replaces it.` : '') +
+                    '\nIf they accept, they count as **passed** for that position (accepted message, invites and the rank picker).',
+                components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`app_offerpick_${subId}`)
+                    .setPlaceholder('Pick the position to offer…')
+                    .addOptions(forms.map(f => ({ label: String(f.name).slice(0, 100), value: String(f._id),
+                        description: (f.open ? 'Open' : 'Closed') + (f.department ? ` · ${f.department}` : ''), emoji: f.open ? '🟢' : '⚪' }))))] });
+        }
+
+        // ── 🔁 Applicant answers the offer ──
+        if (interaction.customId.startsWith('app_offeryes_') || interaction.customId.startsWith('app_offerno_')) {
+            const yes = interaction.customId.startsWith('app_offeryes_');
+            const subId = interaction.customId.replace(yes ? 'app_offeryes_' : 'app_offerno_', '');
+            const { AppSubmission, AppForm } = require('./db');
+            const sub = await AppSubmission.findById(subId).catch(() => null);
+            if (!sub?.offer) return interaction.reply({ content: '❌ This offer no longer exists.', flags: 64 });
+            if (interaction.user.id !== sub.userId) return interaction.reply({ content: '❌ Only the applicant can answer this offer.', flags: 64 });
+            if (sub.offer.status !== 'pending' || !OPEN_APP_STATUSES.includes(sub.status)) {
+                return interaction.update({ components: [] }).catch(() => interaction.reply({ content: '✅ This offer was already answered.', flags: 64 }));
+            }
+            const offerEmbed = (color, line) => EmbedBuilder.from(interaction.message.embeds[0] || new EmbedBuilder().setTitle('Position offer'))
+                .setColor(color).addFields({ name: 'Your answer', value: line });
+
+            if (!yes) {
+                await AppSubmission.updateOne({ _id: sub._id }, { 'offer.status': 'declined', 'offer.answeredAt': new Date() });
+                sub.offer.status = 'declined';
+                await interaction.update({ embeds: [offerEmbed(0x95a5a6, "❌ No thanks — your original application is still being reviewed.")], components: [] });
+                await refreshAppReviewRow(client, sub);
+                await noteOnAppLog(client, sub, { content: `❌ <@${sub.userId}> said **no thanks** to the **${sub.offer.formName}** offer. Their **${sub.formName}** application is still open.` });
+                return;
+            }
+
+            await interaction.deferUpdate();
+            const newForm = await AppForm.findById(sub.offer.formId).catch(() => null);
+            if (!newForm) return interaction.followUp({ content: '❌ That position no longer exists — a staff member will follow up with you.', flags: 64 });
+            const { appResult } = require('./commands/appbuilder');
+
+            await AppSubmission.updateOne({ _id: sub._id }, {
+                status: 'passed', passedBy: sub.offer.byId, passedAt: new Date(),
+                'offer.status': 'accepted', 'offer.answeredAt': new Date(),
+            });
+            sub.offer.status = 'accepted';
+            await interaction.editReply({ embeds: [offerEmbed(0x57f287, `✅ Accepted — welcome to **${newForm.name}**! 🎉`)], components: [] }).catch(() => {});
+            await markAppDecided(client, sub, { status: 'passed', byTag: `${sub.offer.byTag} · offered ${newForm.name}, accepted by applicant` });
+
+            // Their accepted message, links and invites come from the NEW position's form
+            const tpl = appResult.getResultTemplate(newForm, 'accepted');
+            const result = await appResult.deliverAppResult(client, {
+                type: 'accepted', form: newForm, userId: sub.userId, text: tpl.text, links: tpl.links, sub,
+                vars: { userId: sub.userId, username: sub.userTag, form: newForm.name, reason: null,
+                    groupName: appResult.getGroupName(newForm, sub.answers), ...(sub.offer.staff || {}) },
+            }).catch(err => { console.error('[offer accept] deliver failed:', err.message); return { where: 'none' }; });
+
+            let extra = '';
+            if (sub.roblox?.id) {
+                const g = await checkKaviaGroup(sub.roblox.id);
+                if (g && !g.inGroup) {
+                    await sendJoinGroupNudge(client, sub);
+                    await AppSubmission.updateOne({ _id: sub._id }, { waitingGroupJoin: true, waitingGroupSince: new Date() });
+                    extra = `\n👥 They aren't in the Roblox group yet — I sent them a Join button and will post here when they join.`;
+                }
+            }
+            await noteOnAppLog(client, sub, {
+                content: `✅ <@${sub.userId}> **accepted** the offer for **${newForm.name}** (offered by ${sub.offer.byTag}) — counted as passed. ${appResult.describeDelivery(result)}${extra}`,
+                components: sub.roblox?.id && !extra ? [new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(`app_rankoffer_${sub._id}`).setLabel('Rank them').setEmoji('🎮').setStyle(ButtonStyle.Success))] : [],
+            });
+            return;
+        }
+
         if (interaction.customId.startsWith('app_pass_')) {
             const subId = interaction.customId.replace('app_pass_', '');
             const { AppSubmission, AppForm } = require('./db');
@@ -6320,6 +6465,47 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
         }
 
         // ========== APPLICATION DECLINE MODAL ==========
+        // ── 🔁 Offer another position: send it ──
+        if (interaction.customId.startsWith('app_offermodal_')) {
+            await interaction.deferReply({ flags: 64 }).catch(() => {});
+            const [subId, formId] = interaction.customId.replace('app_offermodal_', '').split('_');
+            const { AppSubmission, AppForm } = require('./db');
+            const sub = await AppSubmission.findById(subId).catch(() => null);
+            const newForm = await AppForm.findById(formId).catch(() => null);
+            if (!sub || !newForm) return interaction.editReply({ content: '❌ Application or position not found.' });
+            if (!OPEN_APP_STATUSES.includes(sub.status)) return interaction.editReply({ content: `❌ This application was already **${sub.status}**.` });
+            const { appResult } = require('./commands/appbuilder');
+            const note = (interaction.fields.getTextInputValue('note') || '').trim();
+            sub.offer = {
+                formId: String(newForm._id), formName: newForm.name, byId: interaction.user.id, byTag: interaction.user.tag,
+                note: note || null, at: new Date(), status: 'pending', staff: appResult.staffVars(interaction),
+            };
+            await AppSubmission.updateOne({ _id: sub._id }, { offer: sub.offer });
+
+            const payload = {
+                embeds: [new EmbedBuilder().setColor(0x9b59b6).setTitle(`🔁 We'd like to offer you a different position`)
+                    .setDescription(`Thanks for applying for **${sub.formName}**! After reviewing your application, we'd like to offer you **${newForm.name}** instead.` +
+                        (note ? `\n\n> ${note.replace(/\n/g, '\n> ')}\n> — ${appResult.staffVars(interaction).staffName}` : '') +
+                        `\n\nPress **Accept** to take the **${newForm.name}** position, or **No thanks** to keep your **${sub.formName}** application in review.`)
+                    .setTimestamp()],
+                components: [new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(`app_offeryes_${sub._id}`).setLabel(`Accept ${newForm.name}`.slice(0, 80)).setEmoji('✅').setStyle(ButtonStyle.Success),
+                    new ButtonBuilder().setCustomId(`app_offerno_${sub._id}`).setLabel('No thanks').setEmoji('❌').setStyle(ButtonStyle.Secondary))],
+            };
+            let where = 'none', channelId = null;
+            const ticket = await appResult.findApplicantTicketChannel(client, sub.userId, newForm, sub);
+            if (ticket && await ticket.send({ content: `<@${sub.userId}>`, allowedMentions: { users: [sub.userId] }, ...payload }).catch(() => null)) { where = 'ticket'; channelId = ticket.id; }
+            else {
+                const user = await client.users.fetch(sub.userId).catch(() => null);
+                if (user && await user.send(payload).catch(() => null)) where = 'dm';
+            }
+            await refreshAppReviewRow(client, sub);
+            await noteOnAppLog(client, sub, { content: `🔁 **${interaction.user.tag}** offered <@${sub.userId}> **${newForm.name}** instead — waiting on their answer.` });
+            return interaction.editReply({ content: where === 'none'
+                ? `⚠️ Offer saved, but I couldn't reach <@${sub.userId}> — no linked ticket and their DMs are closed. Let them know another way.`
+                : `✅ Offered **${newForm.name}** to <@${sub.userId}> ${appResult.describeDelivery({ where, channelId }).replace(/^Posted/, '— posted')}` });
+        }
+
         if (interaction.customId.startsWith('app_passmodal_') || interaction.customId.startsWith('app_declinemodal_')) {
             await interaction.deferReply({ flags: 64 }).catch(() => {});
             const accepting = interaction.customId.startsWith('app_passmodal_');
@@ -6913,6 +7099,7 @@ client.once('clientReady', async () => {
     };
     refreshAllAppQueues();
     setInterval(refreshAllAppQueues, 30 * 60 * 1000);
+    addOfferButtonToOpenApps(client).catch(err => console.error('[apps] adding offer buttons failed:', err.message));
 
     // Tickets: inactivity pings + "needing attention" board, every hour (restart-safe)
     const ticketSweep = async () => {

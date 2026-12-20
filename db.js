@@ -296,7 +296,8 @@ const appSubmissionSchema = new mongoose.Schema({
     votesDown: [String],                  // 👎 staff user IDs
     ticketChannelId: String,              // the ticket this application is linked to (results go there)
     waitingGroupJoin: Boolean,            // passed but not in the Roblox group yet → watched every 15 min
-    waitingGroupSince: Date
+    waitingGroupSince: Date,
+    offer: mongoose.Schema.Types.Mixed       // 🔁 another position offered: { formId, formName, byId, byTag, note, at, status, staff }
 }, { versionKey: false });
 
 // The live "still waiting" list at the bottom of each application log channel
