@@ -1823,6 +1823,19 @@ function getWeekStart() {
     return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), diff, 0, 0, 0, 0));
 }
 
+// Staff message counts are stored per week (weekStartDate = the week weeklyCount belongs to) and roll
+// over by themselves on the person's next message, so they're right even if a weekly reset never ran.
+// For the report that runs at the start of a new week, this returns the week that just ENDED and the one before it.
+function staffWeekCounts(log, weekStart = getWeekStart()) {
+    if (!log?.weekStartDate) return { reported: 0, before: 0 };
+    const wsd = new Date(log.weekStartDate).getTime();
+    const W = 7 * 24 * 60 * 60 * 1000, now = weekStart.getTime();
+    if (wsd >= now)         return { reported: log.lastWeekCount || 0, before: log.prevWeekCount || 0 }; // already talked in the new week
+    if (wsd === now - W)    return { reported: log.weeklyCount || 0,   before: log.lastWeekCount || 0 };
+    if (wsd === now - 2 * W) return { reported: 0,                     before: log.weeklyCount || 0 };
+    return { reported: 0, before: 0 }; // quiet for 2+ weeks
+}
+
 async function postWeeklyStats(client) {
     try {
         const channel = await client.channels.fetch(WEEKLY_STATS_CHANNEL_ID).catch(() => null);
@@ -1859,13 +1872,14 @@ async function postWeeklyStats(client) {
 
         // Most active staff member
         const { MessageLog } = require('./db');
-        const topLog = await MessageLog.findOne({ guildId: MOD_REPORT_GUILD_ID }).sort({ weeklyCount: -1 });
-        const topStaff = topLog && topLog.weeklyCount > 0 ? `<@${topLog.userId}> (${topLog.weeklyCount} messages)` : 'No activity recorded';
+        const allLogs = await MessageLog.find({ guildId: MOD_REPORT_GUILD_ID });
+        const counted = allLogs.map(l => ({ log: l, ...staffWeekCounts(l, weekStart) }));
+        const top = counted.sort((a, b) => b.reported - a.reported)[0];
+        const topStaff = top && top.reported > 0 ? `<@${top.log.userId}> (${top.reported} messages)` : 'No activity recorded';
 
         // Staff message total
-        const allLogs = await MessageLog.find({ guildId: MOD_REPORT_GUILD_ID });
-        const totalStaffMessages = allLogs.reduce((sum, l) => sum + (l.weeklyCount || 0), 0);
-        const totalStaffLastWeek = allLogs.reduce((sum, l) => sum + (l.lastWeekCount || 0), 0);
+        const totalStaffMessages = counted.reduce((sum, c) => sum + c.reported, 0);
+        const totalStaffLastWeek = counted.reduce((sum, c) => sum + c.before, 0);
         const staffMsgDiff = totalStaffMessages - totalStaffLastWeek;
 
         // Applications reviewed this week (who passed / declined how many)
@@ -1982,8 +1996,7 @@ async function postModReport(client) {
         const sorted = [...staffMembers.values()].sort((a, b) => a.user.username.localeCompare(b.user.username));
         for (const member of sorted) {
             const log = await MessageLog.findOne({ userId: member.id, guildId: MOD_REPORT_GUILD_ID });
-            const weekly = log?.weeklyCount || 0;
-            const lastWeek = log?.lastWeekCount || 0;
+            const { reported: weekly, before: lastWeek } = staffWeekCounts(log, weekStart);
             const allTime = log?.allTimeCount || 0;
             const lastActive = log?.lastActiveAt;
             const isActive = weekly > 0;
@@ -2000,7 +2013,7 @@ async function postModReport(client) {
             await new Promise(r => setTimeout(r, 500));
         }
 
-        await MessageLog.updateMany({ guildId: MOD_REPORT_GUILD_ID }, [{ $set: { lastWeekCount: '$weeklyCount', weeklyCount: 0, weekStartDate: weekStart } }]);
+        // (no reset needed — counts roll over by themselves on each person's next message)
         console.log('✅ SHR report posted');
     } catch (err) { console.error('Error posting SHR report:', err); }
 }
@@ -6484,11 +6497,39 @@ client.on('messageCreate', async message => {
             if (member && member.roles.cache.has(STAFF_ROLE_ID)) {
                 const { MessageLog } = require('./db');
                 const weekStart = getWeekStart();
+                const W = 7 * 24 * 60 * 60 * 1000;
+                const oneAgo = new Date(weekStart.getTime() - W), twoAgo = new Date(weekStart.getTime() - 2 * W);
+                const wsd = { $ifNull: ['$weekStartDate', new Date(0)] };
+                const newWeek = { $lt: [wsd, weekStart] };
+                // First message of a new week → shift this week into "last week" (and last into "the week before")
                 await MessageLog.findOneAndUpdate(
                     { userId: message.author.id, guildId: MOD_REPORT_GUILD_ID },
-                    { $inc: { weeklyCount: 1, allTimeCount: 1 }, $set: { userTag: message.author.tag, lastActiveAt: new Date(), weekStartDate: weekStart } },
+                    [{ $set: {
+                        prevWeekCount: { $cond: [newWeek,
+                            { $switch: { branches: [
+                                { case: { $eq: [wsd, oneAgo] }, then: { $ifNull: ['$lastWeekCount', 0] } },
+                                { case: { $eq: [wsd, twoAgo] }, then: { $ifNull: ['$weeklyCount', 0] } },
+                            ], default: 0 } },
+                            { $ifNull: ['$prevWeekCount', 0] }] },
+                        lastWeekCount: { $cond: [newWeek,
+                            { $cond: [{ $eq: [wsd, oneAgo] }, { $ifNull: ['$weeklyCount', 0] }, 0] },
+                            { $ifNull: ['$lastWeekCount', 0] }] },
+                        weeklyCount: { $cond: [newWeek, 1, { $add: [{ $ifNull: ['$weeklyCount', 0] }, 1] }] },
+                        allTimeCount: { $add: [{ $ifNull: ['$allTimeCount', 0] }, 1] },
+                        userTag: message.author.tag,
+                        lastActiveAt: '$$NOW',
+                        weekStartDate: weekStart,
+                    } }],
                     { upsert: true }
-                );
+                ).catch(async err => {
+                    // Older MongoDB without pipeline updates → plain count so tracking never stops
+                    console.error('[staff msg tracking] rollover update failed, using simple count:', err.message);
+                    await MessageLog.findOneAndUpdate(
+                        { userId: message.author.id, guildId: MOD_REPORT_GUILD_ID },
+                        { $inc: { weeklyCount: 1, allTimeCount: 1 }, $set: { userTag: message.author.tag, lastActiveAt: new Date(), weekStartDate: weekStart } },
+                        { upsert: true }
+                    );
+                });
             }
         } catch (err) { console.error('Error tracking message:', err); }
     }

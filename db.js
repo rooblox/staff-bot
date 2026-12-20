@@ -354,6 +354,7 @@ const messageLogSchema = new mongoose.Schema({
     guildId: String,
     weeklyCount: { type: Number, default: 0 },
     lastWeekCount: { type: Number, default: 0 },
+    prevWeekCount: { type: Number, default: 0 },   // the week before lastWeekCount (for the Sunday report)
     allTimeCount: { type: Number, default: 0 },
     lastActiveAt: Date,
     weekStartDate: Date
