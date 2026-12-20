@@ -298,6 +298,13 @@ const appSubmissionSchema = new mongoose.Schema({
     likelyBy: String,                     // ⭐ "Likely hire" — staff user ID who marked it
     likelyByTag: String,
     likelyAt: Date,
+    likelyReason: String,                 // why they're a likely hire (optional)
+    denyBy: String,                       // 🚫 "Likely deny" — staff user ID who marked it
+    denyByTag: String,
+    denyAt: Date,
+    denyReason: String,                   // why (required)
+    answerTimes: [Number],                // ms from each question being sent to the answer (typed questions only)
+    aiCheck: mongoose.Schema.Types.Mixed, // 🤖 { level, score, reasons, perQ, timed, at } — a hint for reviewers, not proof
     ticketChannelId: String,              // the ticket this application is linked to (results go there)
     waitingGroupJoin: Boolean,            // passed but not in the Roblox group yet → watched every 15 min
     waitingGroupSince: Date,
@@ -455,6 +462,7 @@ const appDMSessionSchema = new mongoose.Schema({
     questions:     [String],
     state:         { type: String, default: 'intro' },  // 'intro' | 'active' | 'roblox' | 'review'
     roblox:        mongoose.Schema.Types.Mixed,          // their confirmed Roblox account + group check
+    timings:       [Number],                             // ms each typed answer took (for the 🤖 AI check)
     updatedAt:     { type: Date, default: Date.now }
 }, { versionKey: false });
 const AppDMSession = mongoose.model('AppDMSession', appDMSessionSchema);

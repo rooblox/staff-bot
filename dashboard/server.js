@@ -207,7 +207,8 @@ module.exports = function mountDashboard(app, client) {
             id: String(s._id), number: s.number || null, formId: s.formId, formName: s.formName, userId: s.userId, userTag: s.userTag,
             status: s.status, isResubmit: !!s.isResubmit, submittedAt: s.submittedAt,
             roblox: s.roblox ? { id: s.roblox.id, username: s.roblox.username, inGroup: s.roblox.inGroup, rank: s.roblox.rank } : null,
-            claimedBy: s.claimedBy || null, likelyBy: s.likelyBy || null, likelyAt: s.likelyAt || null, votesUp: (s.votesUp || []).length, votesDown: (s.votesDown || []).length,
+            claimedBy: s.claimedBy || null, aiLevel: s.aiCheck?.level || null, likelyBy: s.likelyBy || null, likelyAt: s.likelyAt || null, likelyReason: s.likelyReason || null,
+            denyBy: s.denyBy || null, denyAt: s.denyAt || null, denyReason: s.denyReason || null, votesUp: (s.votesUp || []).length, votesDown: (s.votesDown || []).length,
             passedBy: s.passedBy || null, passedAt: s.passedAt || null, declinedBy: s.declinedBy || null, declinedAt: s.declinedAt || null,
             declineReason: s.declineReason || null, waitingGroupJoin: !!s.waitingGroupJoin, offer: s.offer ? { formName: s.offer.formName, status: s.offer.status } : null,
             ticketChannelId: s.ticketChannelId || null
@@ -230,7 +231,7 @@ module.exports = function mountDashboard(app, client) {
         return {
             counts: { waiting, openForms, loas, sessions, tickets },
             recent: recent.map(slimSub),
-            users: await resolveUsers(recent.flatMap(s => [s.userId, s.claimedBy, s.likelyBy, s.passedBy, s.declinedBy]).filter(Boolean))
+            users: await resolveUsers(recent.flatMap(s => [s.userId, s.claimedBy, s.likelyBy, s.denyBy, s.passedBy, s.declinedBy]).filter(Boolean))
         };
     }
 
@@ -242,7 +243,7 @@ module.exports = function mountDashboard(app, client) {
             forms: forms.map(f => ({ id: String(f._id), name: f.name, department: f.department, open: !!f.open, depts: formDepts(f), category: formCategory(f).key, hiringGoal: f.hiringGoal || null })),
             categories: CATEGORIES.map(({ key, label, icon }) => ({ key, label, icon })),
             submissions: subs.map(slimSub),
-            users: await resolveUsers(subs.flatMap(s => [s.userId, s.claimedBy, s.likelyBy, s.passedBy, s.declinedBy]).filter(Boolean))
+            users: await resolveUsers(subs.flatMap(s => [s.userId, s.claimedBy, s.likelyBy, s.denyBy, s.passedBy, s.declinedBy]).filter(Boolean))
         };
     }
 
@@ -267,11 +268,18 @@ module.exports = function mountDashboard(app, client) {
         if (!canReview(me, form || { name: sub.formName })) return { status: 403, error: 'This application is for another department.' };
         const qs = (form?.questions || []).map(q => (typeof q === 'string' ? q : (q?.text || '')).replace(/^\[[^\]]*\]\s*/, ''));
         const post = await logPostOf(sub);
-        const ids = [sub.userId, sub.claimedBy, sub.likelyBy, sub.passedBy, sub.declinedBy, ...(sub.votesUp || []), ...(sub.votesDown || [])].filter(Boolean);
+        // 🤖 AI check — saved at submit; older apps get checked now (no typing-speed data for those)
+        let ai = sub.aiCheck || null;
+        if (!ai && client.aiCheckApp) {
+            ai = await client.aiCheckApp(sub).catch(() => null);
+            if (ai) AppSubmission.updateOne({ _id: sub._id }, { aiCheck: ai }).catch(() => {});
+        }
+        const ids = [...mentionIds(JSON.stringify(ai?.perQ || [])), sub.userId, sub.claimedBy, sub.likelyBy, sub.denyBy, sub.passedBy, sub.declinedBy, ...(sub.votesUp || []), ...(sub.votesDown || [])].filter(Boolean);
         return {
             sub: { ...slimSub(sub), votersUp: sub.votesUp || [], votersDown: sub.votesDown || [] },
             form: form ? { id: String(form._id), name: form.name, department: form.department } : null,
-            answers: (sub.answers || []).map((a, i) => ({ q: qs[i] || `Question ${i + 1}`, a })),
+            answers: (sub.answers || []).map((a, i) => ({ q: qs[i] || `Question ${i + 1}`, a, ai: ai?.perQ?.[i] || null })),
+            ai: ai ? { level: ai.level, score: ai.score, timed: !!ai.timed, flagged: (ai.perQ || []).filter(p => p.flags?.length).length } : null,
             post: post ? await decorate(messageView(post)) : null,
             users: await resolveUsers(ids)
         };

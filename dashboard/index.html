@@ -405,6 +405,11 @@ nav.bottom button.on{background:linear-gradient(180deg,rgba(163,107,255,.3),rgba
 .btn.primary:hover{filter:brightness(1.1);box-shadow:0 8px 24px rgba(255,111,174,.4)}
 .tabs button.on{background:var(--grad);border-color:transparent}
 .tabs button.likely:not(.on){border-color:rgba(241,196,15,.45);color:#f5d76e}
+.seg button.deny:not(.on){color:#ff8aa0}
+.lean{border-radius:12px;padding:10px 12px;margin-top:10px;border:1px solid}
+.lean.hire{background:rgba(241,196,15,.10);border-color:rgba(241,196,15,.4)}
+.lean.deny{background:rgba(255,92,122,.10);border-color:rgba(255,92,122,.45)}
+.lean-why{margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
 .chip.star{background:rgba(241,196,15,.16);color:#f5d76e;border-color:rgba(241,196,15,.45)}
 .goalbox{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-bottom:12px;display:flex;flex-direction:column;gap:10px}
 .goalrow{display:flex;flex-direction:column;gap:6px}
@@ -419,6 +424,14 @@ nav.bottom button.on{background:linear-gradient(180deg,rgba(163,107,255,.3),rgba
 .goal-set label{font-size:13px;color:var(--mute);margin-right:4px}
 .goal-set input{width:64px;text-align:center;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:6px;font-size:15px;font-weight:700}
 .goal-hint{margin:-4px 0 12px}
+.aicard{border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:4px 0 14px;display:flex;flex-direction:column;gap:6px;background:var(--panel)}
+.aicard.warn{border-color:rgba(255,184,77,.45);background:linear-gradient(120deg,rgba(255,184,77,.10),transparent)}
+.aicard.bad{border-color:rgba(255,92,122,.5);background:linear-gradient(120deg,rgba(255,92,122,.12),transparent)}
+.ai-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.qmeta{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.qm{font-size:12px;padding:3px 8px;border-radius:99px;background:var(--panel2);color:var(--mute)}
+.qm.flag{background:rgba(255,184,77,.14);color:#ffc977}
+.qa.ai-flag{border-color:rgba(255,184,77,.4)}
 .discord{box-shadow:0 8px 24px rgba(88,101,242,.35)}
 .bars .bar .fill{background:var(--grad)}
 .bars .bar .fill.f1{background:linear-gradient(90deg,#f08fb5,#ff6fae)}.bars .bar .fill.f2{background:linear-gradient(90deg,#7fb6ff,#4da3ff)}.bars .bar .fill.f3{background:linear-gradient(90deg,#7fd9a8,#3ecf8e)}.bars .bar .fill.f4{background:linear-gradient(90deg,#f2c46b,#ffb84d)}.bars .bar .fill.f5{background:linear-gradient(90deg,#c49bff,#a36bff)}
@@ -651,7 +664,7 @@ async function pageOverview(view) {
 let appFilter = { status: 'waiting', form: '', q: '' };
 let APPS = null;            // { data, list, selected }
 const wide = () => matchMedia('(min-width: 1100px)').matches;
-const inStatus = (s, st) => st === 'all' || (st === 'waiting' ? WAITING.includes(s.status) : st === 'likely' ? WAITING.includes(s.status) && !!s.likelyBy : st === 'rest' ? WAITING.includes(s.status) && !s.likelyBy : s.status === st);
+const inStatus = (s, st) => st === 'all' || (st === 'waiting' ? WAITING.includes(s.status) : st === 'likely' ? WAITING.includes(s.status) && !!s.likelyBy : st === 'rest' ? WAITING.includes(s.status) && !s.likelyBy : st === 'deny' ? WAITING.includes(s.status) && !!s.denyBy : s.status === st);
 const deptDot = f => { const d = (f?.depts || [])[0] || ''; const c = /Presiden|Owner/.test(d) ? '#f1c40f' : /SHR/.test(d) ? '#ff5c7a' : /PR/.test(d) ? '#ff6fae' : /Media/.test(d) ? '#4da3ff' : /Dev/.test(d) ? '#3ecf8e' : /HR|Human/.test(d) ? '#ffb84d' : /MR/.test(d) ? '#a36bff' : '#9b93a8'; return `<span class="dot" style="background:${c}"></span>`; };
 const avatarImg = (id, size = 40) => { const u = USERS[id] || {}; return u.avatar ? `<img class="av" style="width:${size}px;height:${size}px" src="${h(u.avatar)}" alt="">` : `<span class="av ph" style="width:${size}px;height:${size}px;line-height:${size}px">${h((u.name || '?')[0])}</span>`; };
 
@@ -722,6 +735,25 @@ function pageAppCategories(view, data, cats) {
   countUp(view);
 }
 
+// 🤖 AI check — a hint for reviewers (typing speed, AI-style wording, copied answers), never proof
+const AI_LOOK = { low: ['good', '🟢', 'Low chance of AI'], medium: ['warn', '🟡', 'Medium chance of AI'], high: ['bad', '🔴', 'High chance of AI'] };
+const fmtDur = ms => { const s = Math.round(ms / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
+const aiText = t => h(t).replace(/&lt;@!?(\d+)&gt;/g, (_, id) => '@' + h(USERS[id]?.name || 'someone'));
+function aiCard(ai) {
+  if (!ai) return '';
+  const [cls, dot, label] = AI_LOOK[ai.level] || AI_LOOK.low;
+  return `<div class="aicard ${cls}"><div class="ai-top"><b>🤖 AI check</b><span class="chip ${cls}">${dot} ${label}</span></div>
+    <div class="small">${ai.flagged ? `${ai.flagged} answer${ai.flagged === 1 ? '' : 's'} flagged — marked below.` : 'No signs of AI found in the answers.'}${ai.timed ? '' : ' <span class="dim">No typing-speed data (sent before the checker was added).</span>'}</div>
+    <div class="dim small">A hint, not proof — read the answers yourself before deciding.</div></div>`;
+}
+function qaMeta(a) {
+  if (!a) return '';
+  const bits = [];
+  if (a.ms && !(a.flags || []).some(f => /^(⚡|⏱️)/.test(f))) bits.push(`<span class="qm">⏱️ ${a.words} word${a.words === 1 ? '' : 's'} in ${fmtDur(a.ms)}</span>`);
+  (a.flags || []).forEach(f => bits.push(`<span class="qm flag">${aiText(f)}</span>`));
+  return bits.length ? `<div class="qmeta">${bits.join('')}</div>` : '';
+}
+
 // 🎯 Hiring goal: how many we want from a form vs. how many ⭐ likely hires are picked
 function goalStats(f) {
   const waiting = APPS.data.submissions.filter(s => s.formId === f.id && WAITING.includes(s.status));
@@ -777,7 +809,7 @@ function drawApps(keepPane = false) {
   drawGoal();
   const hasGoal = d.forms.some(f => f.hiringGoal && (!appFilter.form || f.id === appFilter.form));
   if (appFilter.status === 'rest' && !hasGoal) appFilter.status = 'waiting';
-  $('#appTabs').innerHTML = [['waiting', 'Waiting'], ['likely', '⭐ Likely hires'], ...(hasGoal ? [['rest', 'Not picked']] : []), ['passed', 'Passed'], ['declined', 'Declined'], ['all', 'All']].map(([k, l]) => `<button class="${appFilter.status === k ? 'on' : ''}${k === 'likely' ? ' likely' : ''}" data-st="${k}">${l}<span>${count(k)}</span></button>`).join('');
+  $('#appTabs').innerHTML = [['waiting', 'Waiting'], ['likely', '⭐ Likely hires'], ['deny', '🚫 Likely deny'], ...(hasGoal ? [['rest', 'Not picked']] : []), ['passed', 'Passed'], ['declined', 'Declined'], ['all', 'All']].map(([k, l]) => `<button class="${appFilter.status === k ? 'on' : ''}${k === 'likely' ? ' likely' : k === 'deny' ? ' deny' : ''}" data-st="${k}">${l}<span>${count(k)}</span></button>`).join('');
   $('#appTabs').querySelectorAll('[data-st]').forEach(b => b.onclick = () => { appFilter.status = b.dataset.st; drawApps(); });
   const q = appFilter.q.toLowerCase().replace(/^#/, '').trim();
   APPS.list = d.submissions.filter(s => inStatus(s, appFilter.status) && (!appFilter.form || s.formId === appFilter.form) && (!q ||
@@ -790,7 +822,7 @@ function drawApps(keepPane = false) {
       <span class="arow-main">
         <span class="arow-top"><b>${h(USERS[s.userId]?.name || s.userTag || 'Unknown')}</b>${s.number ? `<span class="num">#${h(s.number)}</span>` : ''}<span class="when">${ago(s.submittedAt)}</span></span>
         <span class="arow-sub">${deptDot(formOf(s.formId))}${h(s.formName || 'Application')}</span>
-        <span class="arow-meta">${s.likelyBy && WAITING.includes(s.status) ? `<span class="chip star" title="Marked likely hire by ${h(USERS[s.likelyBy]?.name || '')}">⭐ Likely hire</span>` : ''}${statusChip(s.status)}${s.roblox?.inGroup === false ? '<span class="chip bad">Not in group</span>' : ''}${s.isResubmit ? '<span class="chip info">Resubmit</span>' : ''}${s.claimedBy ? `<span class="claim" title="${h(USERS[s.claimedBy]?.name || '')} is reviewing">👀 ${avatarImg(s.claimedBy, 18)}</span>` : ''}${total ? `<span class="votes"><span class="vb"><i style="width:${(s.votesUp / total) * 100}%"></i></span>👍${s.votesUp} 👎${s.votesDown}</span>` : ''}</span>
+        <span class="arow-meta">${s.aiLevel === 'high' ? '<span class="chip bad" title="High chance of AI — open it to see why">🤖 AI?</span>' : s.aiLevel === 'medium' ? '<span class="chip warn" title="Medium chance of AI — open it to see why">🤖 AI?</span>' : ''}${s.likelyBy && WAITING.includes(s.status) ? `<span class="chip star" title="Likely hire — ${h(USERS[s.likelyBy]?.name || '')}${s.likelyReason ? ': ' + h(s.likelyReason) : ''}">⭐ Likely hire</span>` : s.denyBy && WAITING.includes(s.status) ? `<span class="chip bad" title="Likely deny — ${h(USERS[s.denyBy]?.name || '')}: ${h(s.denyReason || '')}">🚫 Likely deny</span>` : ''}${statusChip(s.status)}${s.roblox?.inGroup === false ? '<span class="chip bad">Not in group</span>' : ''}${s.isResubmit ? '<span class="chip info">Resubmit</span>' : ''}${s.claimedBy ? `<span class="claim" title="${h(USERS[s.claimedBy]?.name || '')} is reviewing">👀 ${avatarImg(s.claimedBy, 18)}</span>` : ''}${total ? `<span class="votes"><span class="vb"><i style="width:${(s.votesUp / total) * 100}%"></i></span>👍${s.votesUp} 👎${s.votesDown}</span>` : ''}</span>
       </span></button>`;
   }).join('') || `<div class="pane-empty small"><div class="big">🎉</div><b>${d.forms.length ? 'Nothing here' : 'No forms for your department yet'}</b><span>${d.forms.length ? 'Try another tab or form.' : ''}</span></div>`;
   $('#alist').querySelectorAll('[data-app]').forEach(b => b.onclick = () => selectApp(b.dataset.app));
@@ -842,7 +874,8 @@ async function openApplicationIn(box, id, inline) {
   box.innerHTML = `
     <div class="adetail">
       <div id="appHead">${appHead(d)}</div>
-      <div class="answers">${d.answers.map((x, i) => `<div class="qa"><div class="qn">${i + 1}</div><div><div class="q">${h(x.q)}</div><div class="a">${h(x.a || '—')}</div></div></div>`).join('') || '<div class="empty">No answers saved</div>'}</div>
+      ${aiCard(d.ai)}
+      <div class="answers">${d.answers.map((x, i) => `<div class="qa ${x.ai?.flags?.length ? 'ai-flag' : ''}"><div class="qn">${i + 1}</div><div style="min-width:0"><div class="q">${h(x.q)}</div><div class="a">${h(x.a || '—')}</div>${qaMeta(x.ai)}</div></div>`).join('') || '<div class="empty">No answers saved</div>'}</div>
       <div id="sessBox"></div>
     </div>
     <div class="actionbar">
@@ -873,7 +906,7 @@ function appHead(d) {
   return `<div class="ahead">
       ${avatarImg(s.userId, 64)}
       <div class="ahead-main">
-        <div class="row wrap" style="gap:8px"><h2>${h(USERS[s.userId]?.name || s.userTag || 'Unknown')}</h2>${s.likelyBy ? '<span class="chip star">⭐ Likely hire</span>' : ''}${statusChip(s.status)}${s.isResubmit ? '<span class="chip info">Resubmitted</span>' : ''}</div>
+        <div class="row wrap" style="gap:8px"><h2>${h(USERS[s.userId]?.name || s.userTag || 'Unknown')}</h2>${s.likelyBy ? '<span class="chip star">⭐ Likely hire</span>' : s.denyBy ? '<span class="chip bad">🚫 Likely deny</span>' : ''}${statusChip(s.status)}${s.isResubmit ? '<span class="chip info">Resubmitted</span>' : ''}</div>
         <div class="dim small">@${h(s.userTag || '')} · ${h(s.formName || '')}${s.number ? ` #${h(s.number)}` : ''} · sent ${ago(s.submittedAt)}</div>
       </div>
     </div>
@@ -882,8 +915,8 @@ function appHead(d) {
       ${fact('Kavià group', rb.inGroup === true ? '<span class="ok">✔ In group</span>' : rb.inGroup === false ? '<span class="no">✘ Not in group</span>' : '—')}
       ${fact('Rank', h(rb.rank || '—'))}
       ${fact('Reviewing', s.claimedBy ? `👀 ${h(USERS[s.claimedBy]?.name || 'Someone')}` : 'Nobody yet')}
-      ${fact('Likely hire', s.likelyBy ? `⭐ ${h(USERS[s.likelyBy]?.name || 'Someone')}${s.likelyAt ? ` · ${ago(s.likelyAt)}` : ''}` : '—')}
     </div>
+    ${s.likelyBy || s.denyBy ? `<div class="lean ${s.denyBy ? 'deny' : 'hire'}"><b>${s.denyBy ? '🚫 Likely deny' : '⭐ Likely hire'}</b> <span class="dim">— ${h(USERS[s.likelyBy || s.denyBy]?.name || 'Someone')} · ${ago(s.likelyAt || s.denyAt)}</span>${(s.likelyReason || s.denyReason) ? `<div class="lean-why">“${h(s.likelyReason || s.denyReason)}”</div>` : ''}</div>` : ''}
     <div class="votebar">
       <div class="vb big ${total ? '' : 'none'}"><i style="width:${total ? (s.votersUp.length / total) * 100 : 0}%"></i></div>
       <div class="row between small"><span>👍 ${s.votersUp.map(x => h(USERS[x]?.name || x)).join(', ') || '—'}</span><span>${s.votersDown.map(x => h(USERS[x]?.name || x)).join(', ') || '—'} 👎</span></div>

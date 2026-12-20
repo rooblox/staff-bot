@@ -1095,6 +1095,7 @@ async function saveAppDMSession(userId, appSession) {
             questions:     appSession.questions,
             state:         appSession.state,
             roblox:        appSession.roblox || null,
+            timings:       appSession.timings || [],
             updatedAt:     new Date()
         }, { upsert: true, returnDocument: 'after' });
     } catch (err) {
@@ -1328,7 +1329,7 @@ async function _refreshAppQueue(client, channelId, moveToBottom) {
                 const waited = now - new Date(s.submittedAt).getTime();
                 const mid = s.logMessageIds?.[s.logMessageIds.length - 1] || s.logMessageId;
                 const link = mid ? ` · [Open](https://discord.com/channels/${ch.guildId}/${channelId}/${mid})` : '';
-                const extra = [s.likelyBy ? '⭐ Likely hire' : '', s.claimedByTag ? `👀 ${String(s.claimedByTag).replace(/#0$/, '')}` : '', appVotesText(s)].filter(Boolean).join(' · ');
+                const extra = [s.likelyBy ? '⭐ Likely hire' : s.denyBy ? '🚫 Likely deny' : '', s.claimedByTag ? `👀 ${String(s.claimedByTag).replace(/#0$/, '')}` : '', appVotesText(s)].filter(Boolean).join(' · ');
                 const line = `${waited > 24 * 3600000 ? '⚠️' : '🟡'} ${s.number ? `\`#${s.number}\` ` : ''}<@${s.userId}> · ${fmtWaiting(waited)}${extra ? ` · ${extra}` : ''}${link}`;
                 if (used + line.length + 60 > budget) break;
                 lines.push(line); used += line.length + 1; shown++;
@@ -1409,6 +1410,73 @@ function appReviewRow(sub) {
     );
 }
 
+// ─────────────────────────── 🤖 AI check ───────────────────────────
+// Free, no API: looks at how fast each typed answer came in, AI-style writing, and answers copied
+// from other applicants. It's a HINT for reviewers — never proof, never an automatic decline.
+const AI_PHRASES_STRONG = ['as an ai', 'delve', 'tapestry', 'a testament to', 'multifaceted', 'i hope this helps', 'certainly!', 'embark on', 'in today\'s fast-paced', 'it is important to note', 'it\'s important to note', 'plays a crucial role', 'navigate the complexities', 'rest assured', 'i am confident that my', 'unwavering', 'meticulous'];
+const AI_PHRASES = ['i am passionate about', 'i\'m passionate about', 'furthermore', 'moreover', 'in conclusion', 'additionally,', 'foster', 'positive environment', 'welcoming environment', 'thrive', 'leverage', 'align with', 'valuable asset', 'contribute positively', 'strong communication skills', 'i believe i would be a great fit', 'i would be honored', 'seamless', 'invaluable', 'elevate', 'commitment to', 'dedication to', 'eager to contribute', 'enhance the', 'ensure that', 'in summary', 'overall,', 'firstly,', 'lastly,', 'a great asset'];
+const aiWords = t => String(t || '').toLowerCase().replace(/[^a-z0-9' ]+/g, ' ').split(/\s+/).filter(Boolean);
+function aiShingles(t) { const w = aiWords(t), out = new Set(); for (let i = 0; i + 2 < w.length; i++) out.add(w.slice(i, i + 3).join(' ')); return out; }
+function aiSimilar(a, b) { if (!a.size || !b.size) return 0; let n = 0; for (const x of a) if (b.has(x)) n++; return n / (a.size + b.size - n); }
+
+// questions: form questions · answers: strings · timings: ms per answer (or empty) · others: [{ id, number, userId, answers }]
+function analyzeAppAnswers({ questions = [], answers = [], timings = [], others = [] }) {
+    const { parseQuestion } = require('./commands/application');
+    let score = 0;
+    const reasons = [], perQ = [];
+    const otherSh = others.map(o => ({ o, sh: (o.answers || []).map(aiShingles) }));
+    answers.forEach((ans, i) => {
+        const q = questions[i] ? parseQuestion(questions[i]) : { type: 'text' };
+        const text = String(ans || ''), lower = text.toLowerCase();
+        const words = aiWords(text).length, flags = [];
+        const ms = timings?.[i] ?? null;
+        const entry = { i, words, ms: ms ?? null, flags };
+        perQ.push(entry);
+        if (q.type && q.type !== 'text') return;           // button answers can't be pasted
+        // ⏱️ Speed: characters per second from the question being sent to the answer arriving
+        if (ms && ms > 0 && text.length >= 80) {
+            const cps = text.length / (ms / 1000);
+            const secs = Math.max(1, Math.round(ms / 1000));
+            if (cps >= 10) { score += 3; flags.push(`⚡ ${words} words in ${secs}s — likely pasted`); }
+            else if (text.length >= 150 && cps >= 6) { score += 1.5; flags.push(`⏱️ ${words} words in ${secs}s — very fast`); }
+        }
+        // ✍️ AI-style phrases and formatting
+        const strong = AI_PHRASES_STRONG.filter(p => lower.includes(p)), soft = AI_PHRASES.filter(p => lower.includes(p));
+        const phraseScore = strong.length * 1.5 + soft.length * 0.5;
+        if (phraseScore >= 1) { score += Math.min(3, phraseScore); flags.push(`✍️ AI-style wording: "${[...strong, ...soft].slice(0, 3).join('", "')}"`); }
+        const dashes = (text.match(/—/g) || []).length;
+        if (dashes >= 2) { score += 1; flags.push(`— ${dashes} long dashes (common in AI text)`); }
+        if (/^\s*(\d+\.|[-•*])\s+\S/m.test(text) && /\n\s*(\d+\.|[-•*])\s+\S/.test(text) || /\*\*[^*]+\*\*/.test(text)) { score += 1; flags.push('📑 Essay-style formatting (lists / bold)'); }
+        // 📋 Copied from another applicant
+        if (words >= 12) {
+            const sh = aiShingles(text);
+            for (const { o, sh: osh } of otherSh) {
+                const sim = Math.max(0, ...osh.map(x => aiSimilar(sh, x)));
+                if (sim >= 0.6) { score += 3; flags.push(`📋 ${Math.round(sim * 100)}% the same as ${o.number ? `#${o.number}` : 'another app'} (<@${o.userId}>)`); break; }
+            }
+        }
+    });
+    perQ.forEach(p => { if (p.flags.length) reasons.push(`Q${p.i + 1}: ${p.flags[0]}`); });
+    const pasted = perQ.some(p => p.flags.some(f => f.startsWith('⚡') || f.startsWith('📋')));
+    const level = score >= 4 || (pasted && score >= 3) ? 'high' : score >= 2 || pasted ? 'medium' : 'low';
+    return { level, score: Math.round(score * 10) / 10, reasons, perQ, timed: (timings || []).some(t => t > 0), at: new Date() };
+}
+// Runs the check for a saved submission (compares with other people's apps for the same form)
+async function aiCheckSubmission(sub) {
+    const { AppForm, AppSubmission } = require('./db');
+    const form = await AppForm.findById(sub.formId).lean().catch(() => null);
+    const others = await AppSubmission.find({ formId: String(sub.formId), userId: { $ne: sub.userId } }, { number: 1, userId: 1, answers: 1 })
+        .sort({ submittedAt: -1 }).limit(300).lean().catch(() => []);
+    return analyzeAppAnswers({ questions: form?.questions || [], answers: sub.answers || [], timings: sub.answerTimes || [], others });
+}
+const AI_LEVEL = { low: '🟢 Low', medium: '🟡 Medium', high: '🔴 High' };
+function aiCheckLine(ai) {
+    if (!ai) return null;
+    const why = ai.reasons.length ? ai.reasons.slice(0, 4).join('\n') : 'No signs found';
+    return `**${AI_LEVEL[ai.level]} chance of AI**\n${why}${ai.reasons.length > 4 ? `\n…and ${ai.reasons.length - 4} more` : ''}${ai.timed ? '' : '\n*(no typing-speed data)*'}\n*A hint, not proof — read the answers yourself.*`.slice(0, 1024);
+}
+client.aiCheckApp = aiCheckSubmission;
+
 // The staff website calls this after changing a hiring goal
 client.refreshAppQueue = channelId => refreshAppQueue(client, channelId);
 
@@ -1422,14 +1490,41 @@ async function hiringProgress(formId) {
     return { goal: form.hiringGoal, picked, others: waiting.length - picked, formName: form.name };
 }
 
-// Third button row: ⭐ Likely hire — narrows the waiting list down to the strongest applicants
+// Third button row: ⭐ Likely hire / 🚫 Likely deny (with a reason) — narrows the waiting list down
+const tagName = t => (t ? String(t).replace(/#0$/, '') : null);
 function appLikelyRow(sub) {
-    const by = sub.likelyByTag ? String(sub.likelyByTag).replace(/#0$/, '') : null;
+    const hire = tagName(sub.likelyByTag), deny = tagName(sub.denyByTag);
     return new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`app_likely_${String(sub._id)}`).setEmoji('⭐')
-            .setLabel(by ? `Likely hire · ${by}`.slice(0, 80) : 'Mark as likely hire')
-            .setStyle(by ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setLabel(hire ? `Likely hire · ${hire}`.slice(0, 80) : 'Likely hire')
+            .setStyle(hire ? ButtonStyle.Success : ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`app_likelydeny_${String(sub._id)}`).setEmoji('🚫')
+            .setLabel(deny ? `Likely deny · ${deny}`.slice(0, 80) : 'Likely deny')
+            .setStyle(deny ? ButtonStyle.Danger : ButtonStyle.Secondary)
     );
+}
+// The "🧭 Leaning" field on the log post, so every reviewer sees the reason
+const LEAN_FIELD = '🧭 Leaning';
+function leanText(sub) {
+    if (sub.likelyBy) return `⭐ **Likely hire** — ${tagName(sub.likelyByTag)}${sub.likelyReason ? `\n> ${sub.likelyReason.slice(0, 400)}` : ''}`;
+    if (sub.denyBy) return `🚫 **Likely deny** — ${tagName(sub.denyByTag)}${sub.denyReason ? `\n> ${sub.denyReason.slice(0, 400)}` : ''}`;
+    return null;
+}
+// New embeds + buttons for the log post message that holds the review buttons
+function leanPayload(msg, sub) {
+    const rows = msg.components.map(r => ActionRowBuilder.from(r));
+    const i = rows.findIndex(r => r.components.some(c => String(c.data?.custom_id || '').startsWith('app_likely')));
+    if (i >= 0) rows[i] = appLikelyRow(sub); else if (rows.length < 5) rows.push(appLikelyRow(sub));
+    const embeds = msg.embeds.map(e => EmbedBuilder.from(e));
+    const last = embeds[embeds.length - 1];
+    if (last) {
+        const fields = (last.data.fields || []).filter(f => f.name !== LEAN_FIELD);
+        const text = leanText(sub);
+        const size = JSON.stringify(last.data).length;
+        if (text && fields.length < 25 && size + text.length < 5800) fields.push({ name: LEAN_FIELD, value: text, inline: false });
+        last.setFields(fields);
+    }
+    return { embeds, components: rows };
 }
 
 // ── 🔁 Offer another position ──
@@ -1462,7 +1557,7 @@ async function addOfferButtonToOpenApps(client) {
         const msg = ch ? await ch.messages.fetch(mid).catch(() => null) : null;
         if (!msg || msg.author.id !== client.user.id) continue;
         const ids = msg.components.flatMap(r => r.components.map(c => c.customId || ''));
-        const hasOffer = ids.some(id => id.startsWith('app_offer_')), hasLikely = ids.some(id => id.startsWith('app_likely_'));
+        const hasOffer = ids.some(id => id.startsWith('app_offer_')), hasLikely = ids.some(id => id.startsWith('app_likelydeny_'));
         if (hasOffer && hasLikely) continue;
         const rows = msg.components.map(r => ActionRowBuilder.from(r));
         if (!hasOffer) {
@@ -1470,11 +1565,14 @@ async function addOfferButtonToOpenApps(client) {
             if (i >= 0) rows[i] = appReviewRow(sub);
             else if (rows.length < 5) rows.push(appReviewRow(sub));
         }
-        if (!hasLikely && rows.length < 5) rows.push(appLikelyRow(sub));
+        if (!hasLikely) {
+            const li = rows.findIndex(r => r.components.some(c => String(c.data?.custom_id || '').startsWith('app_likely_')));
+            if (li >= 0) rows[li] = appLikelyRow(sub); else if (rows.length < 5) rows.push(appLikelyRow(sub));
+        }
         if (await msg.edit({ components: rows }).catch(() => null)) updated++;
         await new Promise(r => setTimeout(r, 400));
     }
-    if (updated) console.log(`[apps] Added the newer review buttons (🔁 offer / ⭐ likely hire) to ${updated} open application(s)`);
+    if (updated) console.log(`[apps] Added the newer review buttons (🔁 offer / ⭐ likely hire / 🚫 likely deny) to ${updated} open application(s)`);
 }
 
 // Re-draws the review row on the application's log post (after offering / an answer)
@@ -1685,7 +1783,9 @@ async function restoreAppDMSessions() {
                 isResubmit:    rec.isResubmit || false,
                 questions:     rec.questions || [],
                 state:         rec.state || 'intro',
-                roblox:        rec.roblox || null
+                roblox:        rec.roblox || null,
+                timings:       rec.timings || [],
+                askedAt:       Date.now()          // the question gets re-sent below
             });
             // Notify the applicant the bot restarted
             try {
@@ -4730,6 +4830,7 @@ if (interaction.customId.startsWith('dmreply_')) {
 
             if (nextIndex < appSession.questions.length) {
                 appSession.questionIndex = nextIndex;
+                appSession.askedAt = Date.now();
                 pendingDMs.set(interaction.user.id, appSession);
                 await saveAppDMSession(interaction.user.id, appSession);
                 const nextQ = parseQuestion(appSession.questions[nextIndex]);
@@ -4849,6 +4950,8 @@ if (interaction.customId.startsWith('dmreply_')) {
             appSession.state = 'active';
             appSession.answers = [];
             appSession.questionIndex = 0;
+            appSession.timings = [];
+            appSession.askedAt = Date.now();
             pendingDMs.set(interaction.user.id, appSession);
             await saveAppDMSession(interaction.user.id, appSession);
 
@@ -4937,10 +5040,16 @@ if (interaction.customId.startsWith('dmreply_')) {
                     userId: interaction.user.id,
                     userTag: interaction.user.tag,
                     answers: appSession.answers,
+                    answerTimes: (appSession.timings || []).map(t => t || 0),
                     status: 'pending',
                     isResubmit: appSession.isResubmit,
                     submittedAt: new Date()
                 });
+                // 🤖 AI check (free, runs here) — saved so the log post and the website can show it
+                try {
+                    submission.aiCheck = await aiCheckSubmission(submission);
+                    await AppSubmission.updateOne({ _id: submission._id }, { aiCheck: submission.aiCheck });
+                } catch (err) { console.error('[app submit] AI check failed:', err.message); }
 
                 // ── STEP 2: Confirm to the applicant right away ──────────────────
                 const notInGroup = rbx && rbx.inGroup === false;
@@ -5005,6 +5114,7 @@ if (interaction.customId.startsWith('dmreply_')) {
                             { name: '🆔 User ID', value: interaction.user.id, inline: true },
                             { name: '📅 Submitted', value: `<t:${Math.floor(Date.now() / 1000)}:f>`, inline: true },
                             ...(rbx ? [{ name: '🎮 Roblox', value: robloxStaffLine(rbx), inline: false }] : []),
+                            ...(submission.aiCheck ? [{ name: '🤖 AI check', value: aiCheckLine(submission.aiCheck), inline: false }] : []),
                             ...(existingPRTicket ? [{ name: '📂 Open PR Ticket', value: `<#${existingPRTicket.channelId}> (Case #${existingPRTicket.caseId})`, inline: false }] : [])
                         ];
 
@@ -5097,6 +5207,8 @@ if (interaction.customId.startsWith('dmreply_')) {
             appSession.questionIndex = 0;
             appSession.state = 'active';
             appSession.roblox = null;
+            appSession.timings = [];
+            appSession.askedAt = Date.now();
             pendingDMs.set(interaction.user.id, appSession);
             await saveAppDMSession(interaction.user.id, appSession);
 
@@ -5173,28 +5285,29 @@ if (interaction.customId.startsWith('dmreply_')) {
             return;
         }
 
-        // ── ⭐ Likely hire (toggle) ──
-        if (interaction.customId.startsWith('app_likely_')) {
+        // ── ⭐ Likely hire / 🚫 Likely deny — set (asks for a reason) or press again to clear ──
+        if (interaction.customId.startsWith('app_likely_') || interaction.customId.startsWith('app_likelydeny_')) {
+            const deny = interaction.customId.startsWith('app_likelydeny_');
+            const subId = interaction.customId.replace(deny ? 'app_likelydeny_' : 'app_likely_', '');
             const { AppSubmission } = require('./db');
-            const sub = await AppSubmission.findById(interaction.customId.replace('app_likely_', '')).catch(() => null);
+            const sub = await AppSubmission.findById(subId).catch(() => null);
             if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
             if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
-            if (sub.likelyBy) { sub.likelyBy = null; sub.likelyByTag = null; sub.likelyAt = null; }
-            else { sub.likelyBy = interaction.user.id; sub.likelyByTag = interaction.user.username; sub.likelyAt = new Date(); }
-            await sub.save();
-            const rows = interaction.message.components.map(r => ActionRowBuilder.from(r));
-            const idx = rows.findIndex(r => r.components.some(c => c.data?.custom_id?.startsWith('app_likely_')));
-            rows[idx === -1 ? rows.length : idx] = appLikelyRow(sub);
-            await interaction.update({ components: rows.slice(0, 5) });
-            refreshAppQueue(client, sub.logChannelId);
-            const prog = sub.likelyBy ? await hiringProgress(sub.formId).catch(() => null) : null;
-            if (prog) {
-                const msg = prog.picked > prog.goal ? `⚠️ That's **${prog.picked}** likely hires for **${prog.goal}** spot${prog.goal === 1 ? '' : 's'} on **${prog.formName}** — you may want to narrow it down.`
-                    : prog.picked === prog.goal ? `🎯 All **${prog.goal}** spot${prog.goal === 1 ? '' : 's'} on **${prog.formName}** are picked!${prog.others ? ` The other **${prog.others}** waiting can be declined or offered another position.` : ''}`
-                    : `⭐ **${prog.picked}/${prog.goal}** picked for **${prog.formName}**.`;
-                await interaction.followUp({ content: msg, flags: 64 }).catch(() => {});
+            if (deny ? sub.denyBy : sub.likelyBy) {           // already marked → clear it
+                if (deny) { sub.denyBy = sub.denyByTag = sub.denyAt = sub.denyReason = null; }
+                else { sub.likelyBy = sub.likelyByTag = sub.likelyAt = sub.likelyReason = null; }
+                await sub.save();
+                await interaction.update(leanPayload(interaction.message, sub));
+                refreshAppQueue(client, sub.logChannelId);
+                return;
             }
-            return;
+            const modal = new ModalBuilder().setCustomId(`app_leanmodal_${deny ? 'deny' : 'hire'}_${subId}`)
+                .setTitle(deny ? '🚫 Likely deny' : '⭐ Likely hire')
+                .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('reason')
+                    .setLabel(deny ? 'Why are they a likely deny?' : 'Why are they a likely hire? (optional)')
+                    .setPlaceholder(deny ? 'e.g. Answers too short, used AI, not active enough' : 'e.g. Great answers, very active, good experience')
+                    .setStyle(TextInputStyle.Paragraph).setMaxLength(400).setMinLength(deny ? 3 : 0).setRequired(deny)));
+            return interaction.showModal(modal);
         }
 
         // ── 👀 I'm reviewing / 👍 / 👎 on an application ──
@@ -6579,6 +6692,33 @@ if (interaction.customId.startsWith('dmreplymodal_')) {
                 : `✅ Offered **${positionName}** to <@${sub.userId}> — ${where === 'ticket' ? `posted in their ticket <#${channelId}>` : 'sent to their DMs'}.` });
         }
 
+        // ── ⭐ Likely hire / 🚫 Likely deny — reason submitted ──
+        if (interaction.customId.startsWith('app_leanmodal_')) {
+            const [, , kind, subId] = interaction.customId.split('_');
+            const deny = kind === 'deny';
+            const { AppSubmission } = require('./db');
+            const sub = await AppSubmission.findById(subId).catch(() => null);
+            if (!sub) return interaction.reply({ content: '❌ Submission not found.', flags: 64 });
+            if (!['pending', 'ticket_sent', 'ticket_opened'].includes(sub.status)) return interaction.reply({ content: `❌ This application was already **${sub.status}**.`, flags: 64 });
+            const reason = (interaction.fields.getTextInputValue('reason') || '').trim().slice(0, 400) || null;
+            const me = interaction.user, now = new Date();
+            // Marking one clears the other
+            if (deny) { Object.assign(sub, { denyBy: me.id, denyByTag: me.username, denyAt: now, denyReason: reason, likelyBy: null, likelyByTag: null, likelyAt: null, likelyReason: null }); }
+            else { Object.assign(sub, { likelyBy: me.id, likelyByTag: me.username, likelyAt: now, likelyReason: reason, denyBy: null, denyByTag: null, denyAt: null, denyReason: null }); }
+            await sub.save();
+            const mid = sub.logMessageIds?.[sub.logMessageIds.length - 1] || sub.logMessageId;
+            const ch = sub.logChannelId ? await client.channels.fetch(sub.logChannelId).catch(() => null) : null;
+            const msg = ch && mid ? await ch.messages.fetch(mid).catch(() => null) : null;
+            if (msg) await msg.edit(leanPayload(msg, sub)).catch(err => console.error('[apps] lean update failed:', err.message));
+            refreshAppQueue(client, sub.logChannelId);
+            let text = deny ? `🚫 Marked <@${sub.userId}> as a **likely deny**.` : `⭐ Marked <@${sub.userId}> as a **likely hire**.`;
+            const prog = await hiringProgress(sub.formId).catch(() => null);
+            if (prog) text += '\n' + (prog.picked > prog.goal ? `⚠️ That's **${prog.picked}** likely hires for **${prog.goal}** spot${prog.goal === 1 ? '' : 's'} on **${prog.formName}** — you may want to narrow it down.`
+                : prog.picked === prog.goal ? `🎯 All **${prog.goal}** spot${prog.goal === 1 ? '' : 's'} on **${prog.formName}** are picked!${prog.others ? ` The other **${prog.others}** waiting can be declined or offered another position.` : ''}`
+                : `⭐ **${prog.picked}/${prog.goal}** picked for **${prog.formName}**.`);
+            return interaction.reply({ content: text, flags: 64, allowedMentions: { parse: [] } });
+        }
+
         if (interaction.customId.startsWith('app_passmodal_') || interaction.customId.startsWith('app_declinemodal_')) {
             await interaction.deferReply({ flags: 64 }).catch(() => {});
             const accepting = interaction.customId.startsWith('app_passmodal_');
@@ -6842,12 +6982,16 @@ client.on('messageCreate', async message => {
                 }
             }
 
+            // ⏱️ How long this answer took (for the 🤖 AI check)
+            if (!appSession.timings) appSession.timings = [];
+            appSession.timings[appSession.questionIndex] = appSession.askedAt ? Math.max(0, message.createdTimestamp - appSession.askedAt) : 0;
             appSession.answers.push(message.content);
             const nextIndex = appSession.questionIndex + 1;
 
             if (nextIndex < appSession.questions.length) {
                 // More questions
                 appSession.questionIndex = nextIndex;
+                appSession.askedAt = Date.now();
                 pendingDMs.set(message.author.id, appSession);
                 await saveAppDMSession(message.author.id, appSession);
                 const nextQ = parseQuestion(appSession.questions[nextIndex]);
