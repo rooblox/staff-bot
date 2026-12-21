@@ -2419,6 +2419,9 @@ client.on('interactionCreate', async interaction => {
     // Weekly session schedule interactions (buttons, selects, modals prefixed with sched_)
     if (await handleScheduleInteraction(interaction, client)) return;
 
+    // MR promotion requests (promo_ buttons, dropdowns and forms)
+    if (interaction.customId?.startsWith('promo_') && await require('./utils/promotionRequests').handlePromotionInteraction(interaction, client)) return;
+
     // Right-click a message → Apps → "Use as App Message" (+ its menus/buttons)
     if (interaction.isMessageContextMenuCommand() && interaction.commandName === 'Use as App Message') {
         try { await require('./commands/appbuilder').appResult.handleUseAsAppMessage(interaction); }
@@ -7303,6 +7306,8 @@ client.once('clientReady', async () => {
         .catch(err => console.error('[verify panels] refresh failed:', err.message));
     // Keep the Beta Testing roster message in sync with the Beta Tester role (Kavià Café Development server)
     try { require('./utils/betaRoster').setupBetaRoster(client); } catch (err) { console.error('[beta roster] setup failed:', err.message); }
+    // MR promotion request panel (HR server)
+    require('./utils/promotionRequests').setupPromotionPanel(client);
 
     // Keep the application queues' "waiting Xh" times fresh
     const refreshAllAppQueues = async () => {
