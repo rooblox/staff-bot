@@ -10,7 +10,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 const {
     EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder,
-    ModalBuilder, TextInputBuilder, TextInputStyle,
+    ModalBuilder, TextInputBuilder, TextInputStyle, PermissionFlagsBits,
 } = require('discord.js');
 const roblox = require('../commands/roblox');
 
@@ -19,6 +19,20 @@ const PANEL_CHANNEL_ID = '1584687043911483674';
 const PANEL_MARKER = '📈 MR Promotion Requests';
 // MR ranks (group rank numbers): Lead Barista, Cafe Supervisor, Assistant Manager, Manager
 const MR_MIN = 11, MR_MAX = 14;
+
+// Only Human Resources server leadership can request, approve or deny:
+// the HR | Leadership role, anyone ranked above it, or server admins.
+const HR_SERVER_ID = '1434556801096876034';
+const HR_LEADERSHIP_ROLE_ID = '1439608585381478471';
+function isHrLeadership(interaction) {
+    if (interaction.guildId !== HR_SERVER_ID || !interaction.member) return false;
+    const m = interaction.member;
+    if (m.permissions?.has?.(PermissionFlagsBits.Administrator)) return true;
+    const roles = m.roles?.cache;
+    if (roles?.has(HR_LEADERSHIP_ROLE_ID)) return true;
+    const role = interaction.guild?.roles.cache.get(HR_LEADERSHIP_ROLE_ID);
+    return !!(role && m.roles?.highest && m.roles.highest.position > role.position);
+}
 
 // The username/reason typed in step 1, kept for a few minutes while they pick the rank
 const pending = new Map(); // token -> { robloxId, username, currentRank, currentName, reason, requesterId, at }
@@ -32,7 +46,7 @@ function panelMessage() {
                 '**3.** Pick their new rank\n\n' +
                 'Your request is posted here for someone else to **✅ Approve** or **❌ Deny**. Approving ranks them in the group automatically.')
             .addFields({ name: 'MR ranks', value: 'Lead Barista → Cafe Supervisor → Assistant Manager → Manager' })
-            .setFooter({ text: "You can't approve your own request" })],
+            .setFooter({ text: "HR Leadership only · You can't approve your own request" })],
         components: [new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId('promo_start').setLabel('Request Promotion').setEmoji('📈').setStyle(ButtonStyle.Success))],
     };
@@ -47,7 +61,8 @@ async function setupPromotionPanel(client) {
         const existing = recent?.find(m => m.author.id === client.user.id && m.embeds[0]?.title === PANEL_MARKER);
         const msg = panelMessage();
         if (existing) {
-            if (existing.embeds[0]?.description !== msg.embeds[0].data.description) await existing.edit(msg).catch(() => {});
+            if (existing.embeds[0]?.description !== msg.embeds[0].data.description
+                || existing.embeds[0]?.footer?.text !== msg.embeds[0].data.footer?.text) await existing.edit(msg).catch(() => {});
         } else {
             await ch.send(msg);
             console.log('[promotions] posted the promotion request panel');
@@ -79,6 +94,13 @@ function requestButtons(robloxId, roleId, requesterId, disabled = false) {
 async function handlePromotionInteraction(interaction, client) {
     const id = interaction.customId || '';
     if (!id.startsWith('promo_')) return false;
+
+    // 🔒 HR leadership only — for every step (request, pick, approve, deny)
+    if (!isHrLeadership(interaction)) {
+        const msg = { content: `🔒 Promotion requests are only for <@&${HR_LEADERSHIP_ROLE_ID}> in the Human Resources server.`, flags: 64, allowedMentions: { parse: [] } };
+        await (interaction.deferred || interaction.replied ? interaction.followUp(msg) : interaction.reply(msg)).catch(() => {});
+        return true;
+    }
 
     // ── Step 1: button → username + reason ──
     if (interaction.isButton() && id === 'promo_start') {
