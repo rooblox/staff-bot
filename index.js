@@ -2419,6 +2419,9 @@ client.on('interactionCreate', async interaction => {
     // Weekly session schedule interactions (buttons, selects, modals prefixed with sched_)
     if (await handleScheduleInteraction(interaction, client)) return;
 
+    // Award events + voting (/awards — awd_ buttons, dropdowns and forms)
+    if (interaction.customId?.startsWith('awd_') && await client.commands.get('awards')?.handleInteraction(interaction, client)) return;
+
     // MR promotion requests (promo_ buttons, dropdowns and forms)
     if (interaction.customId?.startsWith('promo_') && await require('./utils/promotionRequests').handlePromotionInteraction(interaction, client)) return;
 
@@ -7306,6 +7309,8 @@ client.once('clientReady', async () => {
         .catch(err => console.error('[verify panels] refresh failed:', err.message));
     // Keep the Beta Testing roster message in sync with the Beta Tester role (Kavià Café Development server)
     try { require('./utils/betaRoster').setupBetaRoster(client); } catch (err) { console.error('[beta roster] setup failed:', err.message); }
+    // Awards: auto-close voting at each event's closing time
+    try { client.commands.get('awards')?.startAwardsTicker(client); } catch (err) { console.error('[awards] ticker failed:', err.message); }
     // MR promotion request panel (HR server)
     require('./utils/promotionRequests').setupPromotionPanel(client);
 
