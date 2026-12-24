@@ -357,7 +357,8 @@ const giveawaySchema = new mongoose.Schema({
     winners: [String],
     qualifiedCount: Number,
     rerolledBy: String,
-    rerolledAt: Date
+    rerolledAt: Date,
+    recountedAt: Date   // set by /giveaway recount (server-wide message recount)
 }, { versionKey: false });
 
 const messageLogSchema = new mongoose.Schema({

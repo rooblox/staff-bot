@@ -1,4 +1,4 @@
-const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits, SnowflakeUtil, ChannelType } = require('discord.js');
 
 // In-memory store: giveawayId -> { config, participants: Map<userId, msgCount>, endAt, ended, timeoutId }
 // These are kept in sync with MongoDB — DB is the source of truth across restarts.
@@ -125,6 +125,51 @@ async function endGiveaway(client, giveawayId) {
     activeGiveaways.delete(giveawayId);
 }
 
+// ─── Recount: count each entrant's messages across the WHOLE server ─────────────
+// Used to fix giveaways that ended while messages were only counted in the giveaway channel.
+// Scans every text channel / thread the bot can read between the giveaway start and end.
+async function recountMessages(guild, userIds, startMs, endMs, onProgress) {
+    const counts = new Map(userIds.map(id => [id, 0]));
+    const channels = [];
+    const all = await guild.channels.fetch().catch(() => null);
+    for (const ch of all?.values() || []) {
+        if (!ch) continue;
+        if ([ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(ch.type)) channels.push(ch);
+        // Archived threads that might have been active during the giveaway
+        if ((ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement || ch.type === ChannelType.GuildForum) && ch.threads) {
+            const arch = await ch.threads.fetchArchived({ type: 'public', limit: 100 }).catch(() => null);
+            for (const t of arch?.threads?.values() || []) if ((t.archiveTimestamp || 0) >= startMs) channels.push(t);
+        }
+    }
+    const active = await guild.channels.fetchActiveThreads().catch(() => null);
+    for (const t of active?.threads?.values() || []) channels.push(t);
+
+    const me = guild.members.me;
+    let scanned = 0, skipped = 0, messages = 0, done = 0;
+    for (const ch of channels) {
+        done++;
+        const perms = me ? ch.permissionsFor(me) : null;
+        if (!perms?.has(PermissionFlagsBits.ViewChannel) || !perms.has(PermissionFlagsBits.ReadMessageHistory)) { skipped++; continue; }
+        // Skip channels with no messages after the start
+        if (ch.lastMessageId && SnowflakeUtil.timestampFrom(ch.lastMessageId) < startMs) continue;
+        let before = SnowflakeUtil.generate({ timestamp: endMs }).toString();
+        scanned++;
+        for (;;) {
+            const batch = await ch.messages.fetch({ limit: 100, before }).catch(() => null);
+            if (!batch || !batch.size) break;
+            let reachedStart = false;
+            for (const m of batch.values()) {
+                if (m.createdTimestamp < startMs) { reachedStart = true; continue; }
+                if (counts.has(m.author.id)) { counts.set(m.author.id, counts.get(m.author.id) + 1); messages++; }
+            }
+            if (reachedStart || batch.size < 100) break;
+            before = batch.last().id;
+        }
+        if (onProgress && done % 10 === 0) await onProgress(done, channels.length).catch(() => {});
+    }
+    return { counts, scanned, skipped, messages, totalChannels: channels.length };
+}
+
 // ─── Called once on bot startup — restores active giveaways from DB ───────────
 async function restoreGiveaways(client) {
     try {
@@ -223,6 +268,13 @@ module.exports = {
         )
 
         .addSubcommand(sub => sub
+            .setName('recount')
+            .setDescription('Recount entrants\' messages across the whole server for an ended giveaway')
+            .addStringOption(opt => opt.setName('giveaway_id').setDescription('Leave blank = latest giveaway in this channel. Or paste the ID / message link').setRequired(false))
+            .addBooleanOption(opt => opt.setName('announce').setDescription('False = just show the counts to you (default). True = pick winners and announce them'))
+        )
+
+        .addSubcommand(sub => sub
             .setName('reroll')
             .setDescription('Reroll winners for an ended giveaway')
             .addStringOption(opt => opt.setName('giveaway_id').setDescription('Leave blank = latest giveaway in this channel. Or paste the ID / message link').setRequired(false))
@@ -255,7 +307,7 @@ module.exports = {
                     ``,
                     `**Ends:** <t:${Math.floor(endAt.getTime() / 1000)}:R>`,
                     `**Winners:** ${winnersCount}`,
-                    `**Required messages:** ${requiredMessages === 0 ? 'None (just click Enter)' : `${requiredMessages} after entering`}`,
+                    `**Required messages:** ${requiredMessages === 0 ? 'None (just click Enter)' : `${requiredMessages} (any channel, after entering)`}`,
                     `**Selection:** ${selection === 'weighted' ? 'Weighted by message count' : 'Random'}`,
                     ``,
                     `Click **Enter Giveaway** to participate!`
@@ -319,6 +371,93 @@ module.exports = {
                 content: `✅ Giveaway started in ${targetChannel}! Ends <t:${Math.floor(endAt.getTime() / 1000)}:R>.`,
                 flags: 64
             });
+        }
+
+        if (sub === 'recount') {
+            if (!interaction.deferred && !interaction.replied) await interaction.deferReply({ flags: 64 });
+            const say = content => interaction.editReply({ content, embeds: [] });
+            const announce = interaction.options.getBoolean('announce') ?? false;
+            const { Giveaway } = require('../db');
+
+            // Find the giveaway (same rules as reroll)
+            let giveawayId = (interaction.options.getString('giveaway_id') || '').trim();
+            const msgId = giveawayId.match(/(\d{17,20})\/?$/)?.[1];
+            let doc = null;
+            if (!giveawayId) doc = await Giveaway.findOne({ status: 'ended', 'config.channelId': interaction.channelId }).sort({ endedAt: -1, endAt: -1 });
+            else if (msgId) doc = await Giveaway.findOne({ 'config.messageId': msgId });
+            else doc = await Giveaway.findOne({ giveawayId });
+            if (!doc) return say('❌ No ended giveaway found. Run this in the giveaway\'s channel, or paste its ID / message link.');
+            if (doc.status !== 'ended') return say('⚠️ That giveaway is still running — it now counts messages in every channel, so no recount is needed.');
+            giveawayId = doc.giveawayId;
+
+            const config = doc.config;
+            const userIds = (doc.participants || []).map(p => p.userId);
+            if (!userIds.length) return say('❌ Nobody entered that giveaway, so there is nothing to recount.');
+            const guild = interaction.client.guilds.cache.get(config.guildId) || interaction.guild;
+            const startMs = config.messageId ? SnowflakeUtil.timestampFrom(config.messageId) : new Date(doc.createdAt).getTime();
+            const endMs = new Date(doc.endedAt || doc.endAt).getTime();
+
+            // Reuse a recount already done for this giveaway (so announcing doesn't scan twice)
+            let counts;
+            let scanNote = '';
+            if (doc.recountedAt && announce) {
+                counts = new Map(doc.participants.map(p => [p.userId, p.msgCount || 0]));
+                scanNote = `Using the recount from <t:${Math.floor(new Date(doc.recountedAt).getTime() / 1000)}:R>.`;
+            } else {
+                await say(`🔎 Counting messages from **${userIds.length}** entrants across the whole server (<t:${Math.floor(startMs / 1000)}:f> → <t:${Math.floor(endMs / 1000)}:f>)… this can take a few minutes.`);
+                const r = await recountMessages(guild, userIds, startMs, endMs,
+                    (d, t) => say(`🔎 Counting messages… **${d}/${t}** channels checked.`));
+                counts = r.counts;
+                scanNote = `Scanned ${r.scanned} channels${r.skipped ? ` (${r.skipped} I can't read were skipped)` : ''} · ${r.messages} messages from entrants.`;
+                // Save the real counts on the giveaway
+                await Giveaway.updateOne({ giveawayId }, { $set: {
+                    participants: [...counts.entries()].map(([userId, msgCount]) => ({ userId, msgCount })),
+                    recountedAt: new Date(),
+                } });
+            }
+
+            const need = config.requiredMessages || 0;
+            const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+            const qualified = new Map(ranked.filter(([, n]) => n >= need));
+            const top = ranked.slice(0, 15).map(([id, n], i) => `${i + 1}. <@${id}> — **${n}** ${n >= need ? '✅' : '❌'}`).join('\n');
+            const summary = new EmbedBuilder().setColor(0xf1c40f).setTitle(`🔎 Recount — ${config.prize}`.slice(0, 256))
+                .setDescription(`**${qualified.size}/${counts.size}** entrants have **${need}+** messages (counted in every channel during the giveaway).\n\n${top}`.slice(0, 4000))
+                .setFooter({ text: `${scanNote} · Giveaway ID: ${giveawayId}`.slice(0, 2048) });
+
+            if (!announce) {
+                return interaction.editReply({ content: qualified.size
+                    ? 'Nothing has been posted yet. Run `/giveaway recount announce:True` to pick and announce the winners.'
+                    : 'Nothing has been posted.', embeds: [summary], allowedMentions: { parse: [] } });
+            }
+            if (!qualified.size) return interaction.editReply({ content: '❌ Still nobody reached the requirement, so no winners were picked.', embeds: [summary], allowedMentions: { parse: [] } });
+
+            const winners = pickWinners(qualified, config.winnersCount || 1, config.weighted);
+            const winnerMentions = winners.map(id => `<@${id}>`).join(', ');
+            const resultEmbed = new EmbedBuilder()
+                .setTitle('🎉 Giveaway Ended!')
+                .setDescription(`**Prize:** ${config.prize}\n\n🏆 **Winner${winners.length > 1 ? 's' : ''}:** ${winnerMentions}\n\n*Messages were recounted across the whole server — sorry for the earlier mix-up!*`)
+                .addFields(
+                    { name: 'Total Participants', value: `${counts.size}`, inline: true },
+                    { name: 'Qualified', value: `${qualified.size}`, inline: true },
+                    { name: 'Selection', value: config.weighted ? 'Weighted (by messages)' : 'Random', inline: true })
+                .setColor(0x57f287)
+                .setFooter({ text: `Giveaway ID: ${giveawayId} · reroll with /giveaway reroll` })
+                .setTimestamp();
+
+            const channel = await interaction.client.channels.fetch(config.channelId).catch(() => null);
+            if (channel) {
+                const msg = await channel.messages.fetch(config.messageId).catch(() => null);
+                if (msg) await msg.edit({ embeds: [resultEmbed] }).catch(() => {});
+                await channel.send({ content: `🎉 Congratulations ${winnerMentions}!`, embeds: [resultEmbed] }).catch(() => {});
+            }
+            for (const winnerId of winners) {
+                const user = await interaction.client.users.fetch(winnerId).catch(() => null);
+                if (user) await user.send({ embeds: [new EmbedBuilder().setTitle('🎉 You Won!')
+                    .setDescription(`You won the **${config.prize}** giveaway in **${config.guildName}**!`).setColor(0x57f287).setTimestamp()] }).catch(() => {});
+            }
+            await Giveaway.updateOne({ giveawayId }, { $set: { winners, qualifiedCount: qualified.size } });
+            endedGiveaways.set(giveawayId, { config, qualified, lastWinners: winners });
+            return interaction.editReply({ content: `✅ Announced in <#${config.channelId}>! Winner${winners.length > 1 ? 's' : ''}: ${winnerMentions}`, embeds: [summary], allowedMentions: { parse: [] } });
         }
 
         if (sub === 'reroll') {

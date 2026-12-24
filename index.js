@@ -6871,8 +6871,9 @@ client.on('messageCreate', async message => {
     try {
         const { activeGiveaways } = require('./commands/giveaway');
         for (const [gwId, gw] of activeGiveaways.entries()) {
+            // Counts messages in ANY channel of the giveaway's server (not just the giveaway channel)
             if (!gw.ended && gw.participants.has(message.author.id) &&
-                message.channelId === gw.config.channelId) {
+                message.guildId === gw.config.guildId) {
                 const newCount = (gw.participants.get(message.author.id) || 0) + 1;
                 gw.participants.set(message.author.id, newCount);
                 // Throttle DB writes: only persist every 5 messages to reduce load
